@@ -7,6 +7,8 @@ Info.plist.
 
 ## Unreleased
 
+## 0.3.23 — 2026-11-29
+
 ### Fixed
 
 - The app icon's dark plate is a smooth gradient again; in 0.3.22 it showed as three

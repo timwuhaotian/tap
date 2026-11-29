@@ -1854,7 +1854,7 @@ a dim foot, and etches it in cell by cell; Tap takes the idea, not the code or t
   at launch frame by frame, the word crisp at 2×, embers moving. How the motion feels
   is for the eye.
 
-### Unreleased — The social image in grains, and a plate without bands
+### 0.3.23 — The social image in grains, and a plate without bands
 
 At the user's request (2026-11-29: "og-image 也同步更新一下").
 
@@ -1868,8 +1868,8 @@ At the user's request (2026-11-29: "og-image 也同步更新一下").
 - [x] **The icon's plate no longer bands** (§13): drawing the image showed three
   diagonal steps across the plate of the 0.3.22 icon (grey 28, 22, 13 where a smooth
   ramp belongs), from the shadow filter working in linearRGB at 8 bits. Both filters
-  now work in sRGB; the three PNGs are re-rendered. The app carries the fix from the
-  next release on.
+  now work in sRGB; the three PNGs are re-rendered. Released as 0.3.23 the same day,
+  at the user's request ("发 0.3.23 把图标修复带上"), so the installed app carries it.
 - Checked: `cargo xtask check`; the plate sampled along its bottom edge now falls
   24 → 14 a level at a time; both pictures looked at.
 
