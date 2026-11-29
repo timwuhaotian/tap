@@ -1854,6 +1854,25 @@ a dim foot, and etches it in cell by cell; Tap takes the idea, not the code or t
   at launch frame by frame, the word crisp at 2×, embers moving. How the motion feels
   is for the eye.
 
+### Unreleased — The social image in grains, and a plate without bands
+
+At the user's request (2026-11-29: "og-image 也同步更新一下").
+
+- [x] **`assets/og-image.png`** (1200 × 630) redrawn to match 0.3.22: the new icon as
+  `cargo xtask icon` renders it, the word "Tap" in the wordmark's grains (`ROWS`, 9 px
+  pitch, the icon's five tones over a glow of themselves), the same line and address
+  as before, a few embers on the word's grid, on a dark ground with a warm halo behind
+  the icon. Drawn once from a throwaway script, as the image it replaces was; nothing
+  in the repo or the build reads it, and GitHub's social preview is set by hand in the
+  repository's settings (it was not using a custom image when this was drawn).
+- [x] **The icon's plate no longer bands** (§13): drawing the image showed three
+  diagonal steps across the plate of the 0.3.22 icon (grey 28, 22, 13 where a smooth
+  ramp belongs), from the shadow filter working in linearRGB at 8 bits. Both filters
+  now work in sRGB; the three PNGs are re-rendered. The app carries the fix from the
+  next release on.
+- Checked: `cargo xtask check`; the plate sampled along its bottom edge now falls
+  24 → 14 a level at a time; both pictures looked at.
+
 ### Unreleased — A star in the address bar, and a card of what came down
 
 At the user's request (2026-11-11: "增加地址栏收藏的功能" and "下载文件的UX应该更明显一些，比如下载icon点击可以看到各个正在/最近下载文件的进度等等; 点击下载/触发下载应该有个简单的过场动画'文件飞到下载icon'").
@@ -2487,6 +2506,9 @@ grid T keeps its proportions (bar, stem, the kick out to the right, the notch, t
   wordmark's five tones, lit from above: `#FFE2A6` on the bar, then `#FFC25A`,
   `#FFA033`, `#FF7A30`, and `#F2552E` at the bolt's tip, over a soft glow of
   themselves. A few embers fall from the bolt at low opacity.
+  The shadow and glow filters work in sRGB (`color-interpolation-filters="sRGB"`): in
+  the default linearRGB at 8 bits the plate's 12–38 grey has five levels to land on,
+  and the 0.3.22 files showed them as three diagonal bands across the plate.
 - **Dev build.** A graphite plate with grey grains, so a worktree build is never
   mistaken for the installed app. `xtask` swaps the seven colours by name and fails if
   the SVG stops using one.
