@@ -2,7 +2,7 @@
 //!
 //! `icon` renders `packaging/icon.svg` into the PNGs the app and the README use:
 //! `packaging/app-icon.png` (release builds), `packaging/app-icon-dev.png` (debug builds,
-//! on a graphite plate so a local build is never mistaken for the installed one) and
+//! grey on a graphite plate so a local build is never mistaken for the installed one) and
 //! `docs/icon.png`. `scripts/bundle.sh` turns the PNGs into `AppIcon.icns`.
 //!
 //! `check` is the release gate's own step (plan §12, "Releasing"). It checks that the
@@ -20,12 +20,14 @@ use std::{
 
 use resvg::{tiny_skia, usvg};
 
-/// The release plate's gradient, and the graphite one a debug build wears instead.
-const PLATE: [&str; 2] = ["#FFB238", "#FF5A36"];
-const DEV_PLATE: [&str; 2] = ["#7A7F87", "#2F3237"];
-/// The mark's own shadow is tinted for the warm plate; on graphite it is plain black.
-const LIFT: &str = "#7A1E00";
-const DEV_LIFT: &str = "#000000";
+/// The release icon's colours, and what a debug build wears in their place: a night
+/// plate with the wordmark's five warm tones, against graphite with grey grains.
+const PLATE: [&str; 7] = [
+    "#262626", "#0C0C0C", "#FFE2A6", "#FFC25A", "#FFA033", "#FF7A30", "#F2552E",
+];
+const DEV_PLATE: [&str; 7] = [
+    "#7A7F87", "#2F3237", "#FFFFFF", "#F1F2F4", "#DDE0E4", "#C6CAD0", "#AEB3BB",
+];
 
 /// Search's `main` at parity-pin, before the user's PRs: the tracker's line counts for
 /// Search's own files are read here (plan §1).
@@ -71,18 +73,16 @@ fn icons() -> Result<Vec<(tiny_skia::Pixmap, PathBuf)>, String> {
     let root = root();
     let source = root.join("packaging/icon.svg");
     let svg = fs::read_to_string(&source).map_err(|err| format!("{}: {err}", source.display()))?;
-    for colour in PLATE.iter().chain([&LIFT]) {
+    let mut dev = svg.clone();
+    for (colour, grey) in PLATE.iter().zip(DEV_PLATE) {
         if !svg.contains(colour) {
             return Err(format!(
                 "{} no longer uses {colour}; update xtask's colours",
                 source.display()
             ));
         }
+        dev = dev.replace(colour, grey);
     }
-    let dev = svg
-        .replace(PLATE[0], DEV_PLATE[0])
-        .replace(PLATE[1], DEV_PLATE[1])
-        .replace(LIFT, DEV_LIFT);
 
     let release = render(&svg)?;
     Ok(vec![

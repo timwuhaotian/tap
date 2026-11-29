@@ -108,9 +108,10 @@ with its own name and icon, and with fixes of its own.
 - **It can be your browser.** Choose Tap under System Settings › Desktop & Dock ›
   Default web browser; links from other apps open in it, and so do HTML files.
 - **New tabs pile up.** +/⌘T always opens a fresh blank tab instead of reusing the
-  blank one in front; a blank tab shows a small rippling mark, and stays cheap with
-  no web view. A tab's first page fades in from that mark, with the site's name under
-  it, instead of flashing an empty white page.
+  blank one in front; a blank tab shows Tap's name in particles that strike into
+  place, and stays cheap with no web view. While a tab's first page loads, light runs
+  through the word with the site's name under it, and the word bursts apart as the
+  page arrives, instead of flashing an empty white page.
 - **A click on any tab lands in the field**, its address selected and ready to type.
 - **Coding agents browse with it.** Tap puts a `tap` command in `~/.local/bin` and a
   skill where Claude Code, Codex, Gemini and opencode look, so an agent on this Mac

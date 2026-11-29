@@ -50,6 +50,7 @@ mod update_window;
 mod vault;
 mod web;
 mod window;
+mod wordmark;
 
 use objc2::{MainThreadMarker, runtime::ProtocolObject};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};

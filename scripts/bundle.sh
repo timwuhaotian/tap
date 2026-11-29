@@ -1,6 +1,6 @@
 #!/bin/sh
 # Assembles Tap.app around the cargo binary, with the icon from packaging/app-icon.png
-# (app-icon-dev.png, on a graphite plate, for debug builds). Kil's scripts/bundle.sh, ported
+# (app-icon-dev.png, grey on a graphite plate, for debug builds). Kil's scripts/bundle.sh, ported
 # (docs/PLAN.md §4, §12).
 # Usage: scripts/bundle.sh [debug|release]   → prints the .app path
 set -eu

@@ -1,94 +1,114 @@
-//! What the stage shows where there is no page to show yet: a small, quiet mark —
-//! a dot with rings rippling slowly out of it, a tap on still water.
+//! What the stage shows where there is no page to show yet: Tap's name in grains,
+//! a few hundred small squares that strike into place along the T's lightning bolt.
 //!
 //! Search leaves a new tab empty ground; Tap draws this there instead, and keeps it
 //! up while a tab's first page is on its way, so a new tab or a link opened in one
-//! never flashes WebKit's empty white. While it waits the rings quicken, the dot takes
-//! the accent and the site's name sits under it; once the page arrives the ground
-//! fades away over it. Pure ambience: nothing clickable, no model state of its own,
-//! no WebKit view. Its frames run only while it is in front, and redraw only the
-//! mark; Reduce Motion (and light motion) get a still frame and no fades (plan
-//! §5.1.6, `motion::reduced`).
+//! never flashes WebKit's empty white. At rest a glint crosses the word now and
+//! then, embers drift up round it and the grains step aside from the pointer; while
+//! a page is on its way the glint comes round over and over, rippling the word, and
+//! the site's name sits under it; once the page arrives the word bursts apart as the
+//! ground fades away over it. Pure ambience: nothing clickable, no model state of
+//! its own, no WebKit view. Where each grain is comes from `wordmark.rs`; this is
+//! the view that draws them. Its frames run only while it is in front, and redraw
+//! only round the word; Reduce Motion (and light motion) get the word still and no
+//! fades (plan §5.1.6, `motion::reduced`).
 
 use std::cell::{Cell, RefCell};
 
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
-    runtime::NSObject, sel,
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::Retained, runtime::NSObject, sel,
 };
-use objc2_app_kit::{NSBezierPath, NSColor, NSResponder, NSView};
+use objc2_app_kit::{
+    NSBezierPath, NSColor, NSEvent, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView,
+};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CADisplayLink;
 
 use crate::{
     motion::{self, Curve, Follow, Frames},
-    palette,
+    palette::{self, Tint},
+    wordmark::{self, Dot, Grain, HEIGHT, MOTES, Moment, REACH, STRIKE, TONES, WIDTH},
 };
 
-/// How many rings are out at once.
-pub const RINGS: usize = 3;
-/// Seconds for one ring to travel out, at rest and while a page is on its way.
-pub const CALM: f64 = 7.2;
-pub const BUSY: f64 = 2.1;
-/// Where a ring is born and where it has faded by, in points from the dot.
-pub const INNER: f64 = 5.0;
-pub const OUTER: f64 = 38.0;
-/// How far under the mark the site's name sits.
-const LABEL_GAP: f64 = 16.0;
+/// How far under the word the site's name sits.
+const LABEL_GAP: f64 = 18.0;
+/// The grains' tones from the crest to the foot, Tap's amber running to its red:
+/// deeper in a light window, where a pale grain would be lost on white.
+const TONE: [Tint; TONES] = [
+    Tint((1.0, 0.647, 0.122), (1.0, 0.886, 0.651)),
+    Tint((1.0, 0.541, 0.141), (1.0, 0.761, 0.353)),
+    Tint((0.984, 0.424, 0.165), (1.0, 0.627, 0.2)),
+    Tint((0.933, 0.31, 0.169), (1.0, 0.478, 0.188)),
+    Tint((0.824, 0.235, 0.125), (0.949, 0.333, 0.18)),
+];
+/// What a grain warms towards as it lands, under the glint and near the pointer.
+const HOT: Tint = Tint((1.0, 0.816, 0.44), (1.0, 0.965, 0.878));
+/// At rest the word moves slowly enough that every other frame of a fast display
+/// is plenty; anything livelier takes them all.
+const REST_FRAME: f64 = 1.0 / 61.0;
 
 /// What the ground shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ground {
     /// Nothing: the tab in front has a page (or a page of Tap's own) to show.
     Away,
-    /// A blank tab: the mark at rest.
+    /// A blank tab: the word at rest.
     Calm,
     /// A tab's first page is on its way to `host`; `busy` while it is loading.
     Waiting { host: String, busy: bool },
 }
 
-/// Ring `k` at `phase` (0 to 1, one ring's trip): how far out and how strong. It
-/// eases out as a ripple does, and comes in from nothing so none is born at full
-/// strength.
+/// The word's top left corner in a stage of `size`, on whole points so the grains
+/// sit on pixels: across the middle, its own middle a little above halfway down,
+/// where the eye puts the middle of a page.
 #[must_use]
-pub fn ring(phase: f64, k: usize) -> (f64, f64) {
-    #[allow(clippy::cast_precision_loss)] // three rings
-    let p = (phase + k as f64 / RINGS as f64).rem_euclid(1.0);
-    let eased = 1.0 - (1.0 - p).powi(3);
-    let radius = INNER + (OUTER - INNER) * eased;
-    let strength = (p / 0.12).min(1.0) * (1.0 - p).powf(1.4);
-    (radius, strength)
+pub fn origin(size: NSSize) -> NSPoint {
+    NSPoint::new(
+        ((size.width - WIDTH) / 2.0).round(),
+        (size.height * 0.44 - HEIGHT / 2.0).round(),
+    )
 }
 
-/// Where the mark's dot sits in a stage of `size`: across the middle, a little above
-/// halfway down, where the eye puts the middle of a page.
-#[must_use]
-pub fn centre(size: NSSize) -> NSPoint {
-    NSPoint::new(size.width / 2.0, (size.height * 0.44).round())
-}
-
-/// The band the mark and its label are drawn in, all the frames ever redraw.
-fn band(size: NSSize) -> NSRect {
-    let mid = centre(size);
+/// All the frames ever redraw of the grains: the word and as far as one strays.
+fn arena(size: NSSize) -> NSRect {
+    let at = origin(size);
     NSRect::new(
-        NSPoint::new(0.0, mid.y - OUTER - 4.0),
-        NSSize::new(
-            size.width,
-            2.0 * OUTER + LABEL_GAP + 2.0 * palette::line_height(),
-        ),
+        NSPoint::new(at.x - REACH, at.y - REACH),
+        NSSize::new(WIDTH + 2.0 * REACH, HEIGHT + 2.0 * REACH),
+    )
+}
+
+/// The line the site's name is drawn on, as wide as the stage: a long name runs
+/// past the grains' ground.
+fn label_band(size: NSSize) -> NSRect {
+    NSRect::new(
+        NSPoint::new(0.0, origin(size).y + HEIGHT + LABEL_GAP),
+        NSSize::new(size.width, palette::line_height()),
     )
 }
 
 pub struct Ivars {
-    /// How far the rings have come, 0 to 1, wrapping.
-    phase: Cell<f64>,
-    /// 0 at rest, 1 while a page loads: the rings' pace and the dot's colour.
+    grains: Vec<Grain>,
+    /// Seconds since the word began to strike in.
+    age: Cell<f64>,
+    /// The glint's trip, the shimmer's clock and the motes' drift (`wordmark::Moment`).
+    sweep: Cell<f64>,
+    clock: Cell<f64>,
+    drift: Cell<f64>,
+    /// 0 at rest, 1 while a page loads: the glint's pace and the ripple under it.
     busy: RefCell<Follow>,
     /// How strongly the site's name shows.
     label: RefCell<Follow>,
     host: RefCell<String>,
-    /// The whole ground's alpha: 1 in front, to 0 as a page arrives over it.
+    /// The whole ground's alpha: 1 in front, to 0 as a page arrives over it. The
+    /// word bursts apart by as much as the ground has gone.
     veil: RefCell<Follow>,
+    /// Where the pointer last was, from the word's centre, and whether it counts.
+    pointer: Cell<(f64, f64)>,
+    near: RefCell<Follow>,
+    /// Seconds since the last redraw, for the pace at rest.
+    owed: Cell<f64>,
     /// Drawn still: Reduce Motion or light motion when it was last shown.
     still: Cell<bool>,
     frames: Frames,
@@ -124,6 +144,21 @@ define_class!(
             self.setNeedsDisplay(true);
         }
 
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.point(Some(event));
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.point(Some(event));
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.point(None);
+        }
+
         /// One frame of motion, from the display link.
         #[unsafe(method(blankFrame:))]
         fn blank_frame(&self, _link: &CADisplayLink) {
@@ -135,11 +170,18 @@ define_class!(
 impl BlankView {
     pub fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
-            phase: Cell::new(0.0),
+            grains: wordmark::grains(),
+            age: Cell::new(f64::INFINITY),
+            sweep: Cell::new(1.0),
+            clock: Cell::new(0.0),
+            drift: Cell::new(0.0),
             busy: RefCell::new(Follow::at(0.0)),
             label: RefCell::new(Follow::at(0.0)),
             host: RefCell::new(String::new()),
             veil: RefCell::new(Follow::at(1.0)),
+            pointer: Cell::new((0.0, 0.0)),
+            near: RefCell::new(Follow::at(0.0)),
+            owed: Cell::new(0.0),
             still: Cell::new(false),
             frames: Frames::default(),
         });
@@ -147,11 +189,27 @@ impl BlankView {
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         // Its own layer, so the fade is the layer's opacity, not a redraw.
         view.setWantsLayer(true);
+        // SAFETY: a tracking area owned by the view it tracks, for its whole visible
+        // rect; the view lives for the window's life.
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveInKeyWindow
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&area);
         view
     }
 
-    /// Shows `ground`. `fade`: the page it gives way to arrived in the same tab, so
-    /// the ground fades over it; anything else (another tab in front) is at once.
+    /// Shows `ground`. `fade`: it is the same tab as before, so a page that has come
+    /// takes the ground away in a burst and a fade; another tab in front has its own
+    /// at once, and its word strikes in afresh.
     pub fn show(&self, ground: &Ground, fade: bool) {
         let ivars = self.ivars();
         let still = motion::reduced() || motion::light();
@@ -187,6 +245,14 @@ impl BlankView {
             ivars.busy.borrow_mut().aim(busy, Curve::FADE);
             ivars.label.borrow_mut().aim(label, Curve::FADE);
         }
+        if still {
+            ivars.age.set(f64::INFINITY);
+            ivars.near.borrow_mut().set(0.0);
+        } else if fresh || !fade {
+            // A ground come to the front strikes in; the glint follows once it has.
+            ivars.age.set(0.0);
+            ivars.sweep.set(1.0);
+        }
         self.setNeedsDisplay(true);
         if still {
             ivars.frames.pause();
@@ -202,19 +268,63 @@ impl BlankView {
         self.setHidden(true);
         ivars.veil.borrow_mut().set(1.0);
         self.setAlphaValue(1.0);
-        ivars.phase.set(0.0);
+        ivars.near.borrow_mut().set(0.0);
+    }
+
+    /// The pointer moved over the ground, or left it (`None`).
+    fn point(&self, event: Option<&NSEvent>) {
+        let ivars = self.ivars();
+        if ivars.still.get() || self.isHidden() {
+            return;
+        }
+        let Some(event) = event else {
+            ivars.near.borrow_mut().aim(0.0, Curve::FADE);
+            return;
+        };
+        let at = self.convertPoint_fromView(event.locationInWindow(), None);
+        let corner = origin(self.bounds().size);
+        ivars.pointer.set((
+            at.x - corner.x - WIDTH / 2.0,
+            at.y - corner.y - HEIGHT / 2.0,
+        ));
+        ivars.near.borrow_mut().aim(1.0, Curve::QUICK);
+    }
+
+    /// Where everything is now, for `wordmark`.
+    fn moment(&self) -> Moment {
+        let ivars = self.ivars();
+        if ivars.still.get() {
+            return Moment::STILL;
+        }
+        Moment {
+            still: false,
+            age: ivars.age.get(),
+            sweep: ivars.sweep.get(),
+            clock: ivars.clock.get(),
+            busy: ivars.busy.borrow().value().clamp(0.0, 1.0),
+            gone: 1.0 - ivars.veil.borrow().value().clamp(0.0, 1.0),
+            pointer: ivars.pointer.get(),
+            near: ivars.near.borrow().value().clamp(0.0, 1.0),
+        }
     }
 
     fn frame_tick(&self) {
         let ivars = self.ivars();
         let dt = ivars.frames.dt();
         let busy = ivars.busy.borrow().value().clamp(0.0, 1.0);
-        let pace = (1.0 - busy) / CALM + busy / BUSY;
-        ivars
-            .phase
-            .set((ivars.phase.get() + dt * pace).rem_euclid(1.0));
-        ivars.busy.borrow_mut().step(dt);
-        ivars.label.borrow_mut().step(dt);
+        ivars.age.set(ivars.age.get() + dt);
+        ivars.clock.set(ivars.clock.get() + dt);
+        // The embers hurry while a page loads, as the glint does.
+        ivars.drift.set(ivars.drift.get() + dt * (1.0 + 2.4 * busy));
+        // The glint waits for the strike: two lights at once is a muddle.
+        if ivars.age.get() >= STRIKE {
+            ivars
+                .sweep
+                .set(wordmark::sweep_on(ivars.sweep.get(), dt, busy));
+        }
+        let easing = ivars.busy.borrow_mut().step(dt);
+        let naming = ivars.label.borrow_mut().step(dt);
+        let touched = ivars.near.borrow_mut().step(dt) || ivars.near.borrow().value() > 0.001;
         let fading = ivars.veil.borrow_mut().step(dt);
         let veil = ivars.veil.borrow().value().clamp(0.0, 1.0);
         if ivars.veil.borrow().target() <= 0.0 && (!fading || veil <= 0.001) {
@@ -224,30 +334,42 @@ impl BlankView {
         if fading {
             self.setAlphaValue(veil);
         }
-        self.setNeedsDisplayInRect(band(self.bounds().size));
+        let lively = fading
+            || easing
+            || naming
+            || touched
+            || busy > 0.01
+            || ivars.age.get() < STRIKE
+            || ivars.sweep.get() < 1.0;
+        let owed = ivars.owed.get() + dt;
+        if !lively && owed < REST_FRAME {
+            ivars.owed.set(owed);
+            return;
+        }
+        ivars.owed.set(0.0);
+        let size = self.bounds().size;
+        self.setNeedsDisplayInRect(arena(size));
+        if naming {
+            self.setNeedsDisplayInRect(label_band(size));
+        }
     }
 }
 
-fn dot(at: NSPoint, r: f64, color: &NSColor) {
-    color.setFill();
-    NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-        NSPoint::new(at.x - r, at.y - r),
-        NSSize::new(2.0 * r, 2.0 * r),
-    ))
-    .fill();
+/// A grain's colour: its tone, warmed towards white-hot by `heat`.
+fn ink(dot: &Dot, dark: bool) -> Retained<NSColor> {
+    let pick = |tint: Tint| if dark { tint.1 } else { tint.0 };
+    let (cool, hot) = (pick(TONE[dot.tone.min(TONES - 1)]), pick(HOT));
+    let mix = |from: f64, to: f64| from + (to - from) * dot.heat;
+    NSColor::colorWithSRGBRed_green_blue_alpha(
+        mix(cool.0, hot.0),
+        mix(cool.1, hot.1),
+        mix(cool.2, hot.2),
+        dot.alpha,
+    )
 }
 
-fn ring_path(at: NSPoint, r: f64, color: &NSColor, width: f64) {
-    color.setStroke();
-    let path = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
-        NSPoint::new(at.x - r, at.y - r),
-        NSSize::new(2.0 * r, 2.0 * r),
-    ));
-    path.setLineWidth(width);
-    path.stroke();
-}
-
-/// The ground, then the rings, the dot, and the site's name while one is awaited.
+/// The ground, then the embers, the word over them, and the site's name while one
+/// is awaited.
 fn draw_in(view: &BlankView, dirty: NSRect) {
     let dark = palette::is_dark(view);
     palette::GROUND.resolve(dark).setFill();
@@ -255,40 +377,50 @@ fn draw_in(view: &BlankView, dirty: NSRect) {
 
     let ivars = view.ivars();
     let bounds = view.bounds();
-    let mid = centre(bounds.size);
-    let busy = ivars.busy.borrow().value().clamp(0.0, 1.0);
-    // A still frame shows the rings part way out, as a photograph of the ripple.
-    let phase = if ivars.still.get() {
-        0.18
-    } else {
-        ivars.phase.get()
-    };
-    let muted = palette::MUTED.resolve(dark);
-    for k in 0..RINGS {
-        let (radius, strength) = ring(phase, k);
-        let alpha = strength * (0.42 + 0.3 * busy);
-        if alpha > 0.004 {
-            ring_path(mid, radius, &muted.colorWithAlphaComponent(alpha), 1.0);
+    let corner = origin(bounds.size);
+    let mid = NSPoint::new(corner.x + WIDTH / 2.0, corner.y + HEIGHT / 2.0);
+    let moment = view.moment();
+    let paint = |dot: Dot| {
+        if dot.alpha <= 0.004 {
+            return;
         }
-    }
-    // The dot: ink at rest, the accent while a page is on its way.
-    dot(mid, 9.0, &palette::WASH.resolve(dark));
-    if busy < 0.999 {
-        let ink = palette::INK.resolve(dark);
-        dot(mid, 3.2, &ink.colorWithAlphaComponent(0.7 * (1.0 - busy)));
-    }
-    if busy > 0.001 {
-        let accent = NSColor::controlAccentColor();
-        dot(mid, 3.2, &accent.colorWithAlphaComponent(busy));
+        ink(&dot, dark).setFill();
+        NSBezierPath::fillRect(NSRect::new(
+            NSPoint::new(
+                mid.x + dot.x - dot.side / 2.0,
+                mid.y + dot.y - dot.side / 2.0,
+            ),
+            NSSize::new(dot.side, dot.side),
+        ));
+    };
+    if palette::overlaps(dirty, arena(bounds.size)) {
+        if !moment.still {
+            // The embers go with the word when it bursts.
+            let left = 1.0 - moment.gone;
+            for k in 0..MOTES {
+                let ember = wordmark::mote(k, ivars.drift.get(), moment.busy);
+                paint(Dot {
+                    alpha: ember.alpha * left,
+                    ..ember
+                });
+            }
+        }
+        for grain in &ivars.grains {
+            paint(grain.at(&moment));
+        }
     }
     let label = ivars.label.borrow().value().clamp(0.0, 1.0);
     let host = ivars.host.borrow();
     if label > 0.004 && !host.is_empty() {
         let width = palette::text_width(&host).min(bounds.size.width - 48.0);
         let rect = NSRect::new(
-            NSPoint::new((bounds.size.width - width) / 2.0, mid.y + OUTER + LABEL_GAP),
+            NSPoint::new(
+                (bounds.size.width - width) / 2.0,
+                label_band(bounds.size).origin.y,
+            ),
             NSSize::new(width.max(0.0) + 1.0, palette::line_height()),
         );
+        let muted = palette::MUTED.resolve(dark);
         palette::draw_text(&host, rect, &muted.colorWithAlphaComponent(label));
     }
 }
@@ -298,42 +430,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_ring_ripples_out_and_fades_and_none_is_born_at_full_strength() {
-        let (born, at_birth) = ring(0.0, 0);
-        assert!((born - INNER).abs() < 1e-9 && at_birth.abs() < 1e-9);
-        let mut last = born;
-        for step in 1..100 {
-            let (radius, strength) = ring(f64::from(step) / 100.0, 0);
-            assert!(radius > last, "always outwards");
-            assert!((0.0..=1.0).contains(&strength));
-            last = radius;
-        }
-        assert!(last <= OUTER + 1e-9, "never past the mark's edge: {last}");
-        let (_, late) = ring(0.97, 0);
-        assert!(late < 0.01, "faded by the edge: {late}");
-    }
-
-    #[test]
-    fn the_rings_are_spread_evenly_and_the_loop_wraps() {
-        let radii: Vec<f64> = (0..RINGS).map(|k| ring(0.1, k).0).collect();
-        assert!(radii[0] < radii[1] && radii[1] < radii[2], "{radii:?}");
-        for k in 0..RINGS {
-            let (a, b) = (ring(0.0, k), ring(1.0, k));
-            assert!((a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9);
-        }
-    }
-
-    #[test]
-    fn the_mark_is_small_and_sits_a_little_above_the_middle_of_any_stage() {
-        for (wide, high) in [(560.0, 300.0), (1280.0, 768.0), (3000.0, 1800.0)] {
+    fn the_word_sits_a_little_above_the_middle_of_any_stage_on_whole_points() {
+        for (wide, high) in [(560.0, 300.0), (1281.0, 768.0), (3000.0, 1800.0)] {
             let size = NSSize::new(wide, high);
-            let mid = centre(size);
-            assert!((mid.x - wide / 2.0).abs() < f64::EPSILON);
-            assert!(mid.y < high / 2.0 && mid.y > high / 3.0);
+            let at = origin(size);
+            assert!(at.x.fract().abs() < f64::EPSILON && at.y.fract().abs() < f64::EPSILON);
+            assert!((at.x + WIDTH / 2.0 - wide / 2.0).abs() <= 0.5);
+            let mid = at.y + HEIGHT / 2.0;
+            assert!(mid < high / 2.0 && mid > high / 3.0);
             // The same few points across whatever the window is: a mark, not a picture.
-            let band = band(size);
-            assert!(band.size.height < 140.0, "{band:?}");
-            assert!(band.origin.y >= 0.0 && band.origin.y + band.size.height <= high);
+            assert!(at.y >= 0.0 && at.y + HEIGHT <= high);
+        }
+    }
+
+    #[test]
+    fn the_frames_redraw_the_word_and_as_far_as_a_grain_strays_and_no_more() {
+        let size = NSSize::new(1280.0, 768.0);
+        let (at, arena) = (origin(size), arena(size));
+        assert!((arena.origin.x - (at.x - REACH)).abs() < f64::EPSILON);
+        assert!((arena.size.width - (WIDTH + 2.0 * REACH)).abs() < f64::EPSILON);
+        assert!(arena.size.width * arena.size.height < 0.25 * size.width * size.height);
+        // The site's name is under the word, inside what a fade redraws.
+        let label = label_band(size);
+        assert!(label.origin.y > at.y + HEIGHT);
+        assert!(label.origin.y + label.size.height < arena.origin.y + arena.size.height);
+    }
+
+    #[test]
+    fn a_grain_wears_its_tone_and_warms_to_white_hot() {
+        let dot = Dot {
+            x: 0.0,
+            y: 0.0,
+            side: 3.0,
+            tone: TONES - 1,
+            heat: 0.0,
+            alpha: 0.5,
+        };
+        for dark in [false, true] {
+            let pick = |tint: Tint| if dark { tint.1 } else { tint.0 };
+            let (cool, hot) = (ink(&dot, dark), ink(&Dot { heat: 1.0, ..dot }, dark));
+            assert!((cool.redComponent() - pick(TONE[TONES - 1]).0).abs() < 1e-6);
+            assert!((cool.greenComponent() - pick(TONE[TONES - 1]).1).abs() < 1e-6);
+            assert!((hot.greenComponent() - pick(HOT).1).abs() < 1e-6);
+            assert!((cool.alphaComponent() - 0.5).abs() < 1e-6);
         }
     }
 }

@@ -114,7 +114,7 @@ are removed. Earlier descriptions of those imports below are historical, not cur
 | Scope | **Full parity with Search before 1.0** (minus translation). Changed 2026-11-04: 0.1.0 ships once M2 is done (§15). |
 | Signing | **Developer ID Application: HAOTIAN WU (43VLF3KTFZ)**, the identity in the login keychain that Kil signs with. Signing, notarization, the passkeys entitlement and the updater are set up from the start. |
 | Release flow | **Copied from Kil** (`~/code/kil/RELEASING.md`, `scripts/release.sh`, `crates/kil/src/update.rs`). Releases are built, signed and notarized locally; CI never builds them. Each release overwrites one file in git, `releases/Tap-arm64.dmg`. The updater reads `releases/latest.toml` on `main`. Versions are for maintainers, not users. As with Kil, only **arm64** is released (§12). |
-| Icon | **"Bolt T"**: a heavy T whose stem breaks into a lightning bolt, on a warm gradient plate. Drawn in code (§13). |
+| Icon | **"Bolt T"**: a heavy T whose stem breaks into a lightning bolt, drawn in grains (small squares on a grid) on a night plate since 0.3.22; before that a solid mark on a warm gradient plate. Drawn in code (§13). |
 | Location | `/Users/wuhaotian/code/tap` |
 
 ### Why WebKit and AppKit (alternatives considered)
@@ -270,7 +270,7 @@ doesn't mean no Foundation. `fnd` wraps:
 
 | Command | What it does |
 |---|---|
-| `icon` | Renders `packaging/icon.svg` (the source of truth) with `resvg` into `packaging/app-icon.png` (1024²), `app-icon-dev.png` (graphite plate) and `docs/icon.png` (README). The files are committed, as Kil's are, and CI fails if they drift from the SVG |
+| `icon` | Renders `packaging/icon.svg` (the source of truth) with `resvg` into `packaging/app-icon.png` (1024²), `app-icon-dev.png` (graphite plate, grey grains) and `docs/icon.png` (README). The files are committed, as Kil's are, and CI fails if they drift from the SVG |
 | `check` | The release gate's own step (§12): the committed icon PNGs match `packaging/icon.svg` (nothing is rewritten), and the parity tracker (Appendix A) lists every Swift file in Search's `Sources/Search` exactly once with its line count — read at `d1639aa`, or at the reference build `6d6effd` for a row marked `(#nnn branch)`. Search comes from `$SEARCH_DIR`, by default `~/code/Search` |
 | `fresh` | Port of Search's `fresh.sh`: a first launch in a wiped test world |
 | `extract-js [--check]`, `sync-tests` | JS assets (§5.4) and the vendored Python suite (§9) |
@@ -489,7 +489,7 @@ Every value lives in `tap-core/src/identity.rs`.
 | AppleScript `Search.sdef`, suite `Srch` | `Tap.sdef`, suite `TapS` |
 | Logger subsystem `com.officecommun.search` | `com.timwuhaotian.tap`, with the same categories |
 | `hello@officecommun.com`; "by Office Commun"; "© Office Commun · Search" | The user's contact (open item §14); "© 2026 Tap contributors". `LICENSE` keeps the MIT notice. |
-| `Logomark` path (`Design.swift:301`, `Icon/icon.swift:22`) | The Bolt-T path in `packaging/icon.svg`. `tap-core/src/mark.rs` carries the same path for the in-app logo, with a test that keeps the two equal |
+| `Logomark` path (`Design.swift:301`, `Icon/icon.swift:22`) | The Bolt T in `packaging/icon.svg`, a square a cell of the wordmark's T in `tap-shell/src/wordmark.rs` (`ROWS`, its first 19 columns): the icon and the blank tab's word are the same letter |
 
 **Must stay "search":** anything that means the verb or feature. That includes:
 
@@ -1816,6 +1816,44 @@ At the user's request (2026-11-28: "iframe和输入框里的选区也支持高�
   `#ta`. Real right-clicks in the text area and in the frame show Tap's Copy Link to
   Highlight under Copy.
 
+### 0.3.22 — Tap in grains
+
+At the user's request (2026-11-29: "空白页placeholder 和 页面加载效果我觉得不够cool，参照粒子效果，把Tap
+设计成很酷的粒子字体并加入动态transition效果 参考 https://omarchy.org/ 并同步修改我们的app icon").
+The reference draws its wordmark as blocks on a grid, toned in bands from a pale crest to
+a dim foot, and etches it in cell by cell; Tap takes the idea, not the code or the look.
+
+- [x] **The word** (`tap-shell/src/wordmark.rs`, new; no AppKit, no state): "Tap" on a
+  50 × 25 grid, hand-set in `ROWS`, 497 grains of 3 pt on a 4 pt pitch (200 × 100 pt).
+  The T is the icon's Bolt T, its bolt striking below the baseline as far as the p's
+  descender. Five tones by row, Tap's amber to its red, deeper in a light window.
+- [x] **Motion**, all plain arithmetic on a `Moment`, so every frame is a pure function:
+  - *Strike*: a ground come to the front (a new tab, a tab switched to, the launch)
+    drops its grains in along the bolt's slant, left to right over 0.36 s, each 0.44 s
+    on its way, landing white-hot and cooling.
+  - *Glint*: a tilted band of light crosses the word in 1.5 s every 7 s, lifting what
+    it lights by a point; while a page loads it comes round every 1.15 s and lifts
+    more, a ripple running through the word (the old rings' two tempos).
+  - *Embers*: 24 motes rise round the word, quicker while loading.
+  - *Pointer*: grains within 44 pt step aside by up to 14 pt and warm.
+  - *Burst*: as a first page commits, the grains fly outwards by as much as the ground
+    has faded (`FADE`), so the page comes up through them.
+- [x] **The view** (`blank.rs`): `Ground` and `show` are as they were, so `window.rs`
+  is untouched. Frames redraw only the word and 150 pt round it (`arena`; a quarter of
+  a stage at most, tested), and at rest only every other frame of a 120 Hz display. A
+  tracking area (key window only) feeds the pointer. Reduce Motion and light motion
+  get the word still, no embers and no fades.
+- [x] **The icon** (§13): the same T in grains on a night plate; the debug build's is
+  grey on graphite. `xtask` swaps seven colours for it instead of three.
+- `fixed-deviation`, as the ripple mark it replaces was: Search leaves both blank.
+- Checked: `cargo test` (`wordmark::tests`: every grain comes home after the strike,
+  never leaves the arena, lands hot and cools; the burst only goes outwards and ends
+  unseen; the glint is off the word at both ends of its trip and round sooner when
+  busy; `blank::tests` for the place, the arena and the tones), clippy `-D warnings`,
+  nightly fmt, `cargo xtask check`. Seen in a debug build in a test world: the strike
+  at launch frame by frame, the word crisp at 2×, embers moving. How the motion feels
+  is for the eye.
+
 ### Unreleased — A star in the address bar, and a card of what came down
 
 At the user's request (2026-11-11: "增加地址栏收藏的功能" and "下载文件的UX应该更明显一些，比如下载icon点击可以看到各个正在/最近下载文件的进度等等; 点击下载/触发下载应该有个简单的过场动画'文件飞到下载icon'").
@@ -2435,24 +2473,30 @@ Search's keys (`build.sh:180-262`), with Tap's name:
 ## 13. Icon: "Bolt T"
 
 The mark is a heavy T. Its stem breaks partway down into a lightning-bolt zig-zag that
-ends in a point. It is a single closed path in `packaging/icon.svg`
-(`M262 232 H762 V382 H592 V518 L650 518 L470 800 L512 590 L432 590 V382 H262 Z`, with a
-24-unit round-joined stroke), so the icon and the in-app logo (About header, Welcome)
-are the same shape.
+ends in a point. Since 0.3.22 it is drawn in grains: the T of the wordmark the blank tab
+draws (`tap-shell/src/wordmark.rs`, `ROWS`, columns 0–18), one rounded square a cell on a
+26 px pitch, 181 of them, so the icon and the word in the app are the same letter. Until
+0.3.21 it was a single closed path
+(`M262 232 H762 V382 H592 V518 L650 518 L470 800 L512 590 L432 590 V382 H262 Z`); the
+grid T keeps its proportions (bar, stem, the kick out to the right, the notch, the tip).
 
 - **Plate.** Apple's grid: 824/1024 rounded square, corner radius 22.37%, soft shadow
   (as `Icon/icon.swift:89-117`).
-- **Colour.** A warm gradient from top-left amber `#FFB238` to bottom-right
-  orange-red `#FF5A36`. The mark is near-white `#FFF8F0`.
-- **Dev build.** A graphite plate, so a worktree build is never mistaken for the
-  installed app.
+- **Colour.** A night plate, `#262626` to `#0C0C0C` (neutral, so the dark gradient
+  steps in all three channels at once and does not band in colour). The grains wear the
+  wordmark's five tones, lit from above: `#FFE2A6` on the bar, then `#FFC25A`,
+  `#FFA033`, `#FF7A30`, and `#F2552E` at the bolt's tip, over a soft glow of
+  themselves. A few embers fall from the bolt at low opacity.
+- **Dev build.** A graphite plate with grey grains, so a worktree build is never
+  mistaken for the installed app. `xtask` swaps the seven colours by name and fails if
+  the SVG stops using one.
 - **Files, as Kil does them.** `cargo xtask icon` renders `packaging/icon.svg` into
   `packaging/app-icon.png` (1024²), `app-icon-dev.png` and `docs/icon.png`, and they're
   committed.
   `bundle.sh` turns the PNG into `AppIcon.icns` with `sips` and `iconutil`. There are
   no Icon Composer dark or tinted variants; Kil has none either.
 - **Done** (2026-11-04): it reads clearly at 32 px, and the graphite dev variant is
-  distinct.
+  distinct. Redrawn in grains 2026-11-29 (§8 "0.3.22").
 
 ## 14. Open items for the user
 
@@ -2505,6 +2549,7 @@ Resolved 2026-11-04, by copying Kil's setup:
 | 2026-11-27 | At the user's request, tabs narrow without limit to fit the row (Chrome's behaviour) and the row never scrolls; reverses the 2026-11-19 row above (`fixed-deviation`). `TAB_MIN`, scrolling and the pinned + are gone; the mark shrinks and disappears (under 6 pt) in a sliver of a tab. |
 | 2026-11-28 | At the user's request, share and copy a page (§8 "0.3.20 — Share and copy a page"): Copy Clean Link, Copy as Markdown Link and File › Share… ported from Search; Copy Page as Markdown, Copy Link to Highlight and Show QR Code added. Copy as Markdown Link also writes HTML (`fixed-deviation`); Tap's highlight item gives way to WebKit's own where it has one. |
 | 2026-11-28 | At the user's request, Copy Link to Highlight reads a selection in a frame (the link is the frame's address) or a text field (with the field's id as the fallback fragment) — §8 "0.3.21 — Highlight links from frames and text fields". |
+| 2026-11-29 | At the user's request ("空白页placeholder 和 页面加载效果我觉得不够cool … 把Tap设计成很酷的粒子字体并加入动态transition效果 参考 https://omarchy.org/ 并同步修改我们的app icon"), the blank tab's ripple mark becomes the word "Tap" in grains that strike in, glint, step aside from the pointer and burst apart as a page arrives, and the icon is redrawn as the same T in grains on a night plate (§8 "0.3.22 — Tap in grains", §13). Reverses the 2026-11-06 row's "small ripple mark" and the warm plate of 2026-11-04; the word is 200 × 100 pt, well under the bench that row called too big. `fixed-deviation`: Search leaves a blank tab empty. |
 | 2026-11-10 | At the user's request ("还是给tab增加一个close button吧，现在只能靠快捷键关闭tab"), every tab wide enough to show a title wears its close cross at rest, not only the live tab and the one under the pointer (`fixed-deviation` from Search's `TabBar.swift`, which shows it on hover alone). `strip.rs` draws and hit-tests the cross by one `titled` rule, so a cross is always where a click closes its tab; a tab down to its narrowest in a crowded row has room for neither title nor cross, and one on its way out fades with none. Verified through the bench: a click on a tab's cross closed it. |
 
 ## Appendix A — Parity tracker

@@ -7,6 +7,21 @@ Info.plist.
 
 ## Unreleased
 
+## 0.3.22 — 2026-11-29
+
+### Changed
+
+- **A new tab shows Tap's name in particles**: a few hundred small squares strike into
+  place along the T's lightning bolt, a glint crosses them now and then, embers drift
+  up around the word, and the squares step aside from the pointer. It replaces the
+  small ripple mark.
+- **A livelier wait for a page**: while a tab's first page loads, light runs through
+  the word over and over; when the page arrives the word bursts apart and the page
+  comes up through it.
+- **A new icon**: the same lightning-bolt T, drawn in the same squares, glowing amber
+  to red on a dark plate.
+- With Reduce Motion on, the word is shown still.
+
 ## 0.3.21 — 2026-11-28
 
 ### Changed
