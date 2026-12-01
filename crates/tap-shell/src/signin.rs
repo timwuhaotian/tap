@@ -62,7 +62,7 @@ struct Offer {
     changed: bool,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Looked {
     tab: TabId,
     host: String,
@@ -72,11 +72,25 @@ struct Looked {
 }
 
 #[derive(Default)]
+struct Generations {
+    field: u64,
+    page: u64,
+}
+
+#[derive(Default)]
 struct State {
     up: Option<Up>,
     /// The page whose accounts were looked up for the box the caret is in: the box says
     /// where it is on every frame of a scroll, and the keychain is asked once per box.
     looked: Option<Looked>,
+    /// The latest position of `looked`, including while its keychain answer is in flight.
+    looked_spot: Option<NSRect>,
+    /// Async reads only land on the field and document that asked for them.
+    generations: HashMap<TabId, Generations>,
+    /// Where every field and document id comes from: one count for the whole process,
+    /// never reused. A tab forgotten and a tab made since with the same id never share
+    /// one, so no answer of the first lands on the second.
+    serial: u64,
     /// Picked into: the list doesn't come straight back for the box still in use.
     picked_into: Option<TabId>,
     /// Filled on its own: the page the form was found on. Once per page — a refill
@@ -120,6 +134,71 @@ fn active() -> Option<TabId> {
     rt::read(tap_core::browser::Browser::active).flatten()
 }
 
+fn next_id(state: &mut State) -> u64 {
+    state.serial = state.serial.wrapping_add(1);
+    state.serial
+}
+
+fn next_field_generation(state: &mut State, tab: TabId) -> u64 {
+    let id = next_id(state);
+    state.generations.entry(tab).or_default().field = id;
+    id
+}
+
+/// The committed document's id; a fresh one for a tab that has none yet.
+fn page_generation(state: &mut State, tab: TabId) -> u64 {
+    if state.generations.get(&tab).is_none_or(|g| g.page == 0) {
+        let id = next_id(state);
+        state.generations.entry(tab).or_default().page = id;
+    }
+    state.generations[&tab].page
+}
+
+fn next_page_generation(state: &mut State, tab: TabId) -> u64 {
+    let id = next_id(state);
+    state.generations.entry(tab).or_default().page = id;
+    id
+}
+
+fn field_answer_current(
+    state: &State,
+    tab: TabId,
+    field: u64,
+    page: u64,
+    looked: &Looked,
+) -> Option<NSRect> {
+    let generations = state.generations.get(&tab)?;
+    (generations.field == field
+        && generations.page == page
+        && state.looked.as_ref() == Some(looked))
+    .then_some(state.looked_spot?)
+}
+
+fn autofill_answer_current(state: &State, tab: TabId, page: u64, host: &str, clear: bool) -> bool {
+    state.generations.get(&tab).is_some_and(|g| g.page == page)
+        && state
+            .filled
+            .get(&tab)
+            .is_some_and(|(h, c)| h == host && *c == clear)
+}
+
+fn field_accounts(
+    mut kept: Vec<vault::Kept>,
+    clear: bool,
+    given: Option<&str>,
+) -> Vec<vault::Kept> {
+    kept.retain(|k| !clear || k.clear);
+    // The account whose name the step before was sent with comes first.
+    if let Some(given) = given
+        && let Some(at) = kept.iter().position(|k| k.user.eq_ignore_ascii_case(given))
+    {
+        let first = kept.remove(at);
+        kept.insert(0, first);
+    }
+    kept.truncate(MOST);
+    kept
+}
+
 // MARK: - the list under a box
 
 /// The caret moved into a sign-in box (`rect`, in the page's CSS pixels), or out of one
@@ -134,8 +213,10 @@ pub fn field(
 ) {
     let Some(rect) = rect else {
         let mine = STATE.with_borrow_mut(|s| {
+            next_field_generation(s, tab);
             if s.looked.as_ref().is_some_and(|l| l.tab == tab) {
                 s.looked = None;
+                s.looked_spot = None;
             }
             if s.picked_into == Some(tab) {
                 s.picked_into = None;
@@ -167,35 +248,81 @@ pub fn field(
         wide,
     };
     // The same box, moved by a scroll: the list follows it and keeps the moment it came
-    // up; a box with no accounts stays without until the caret leaves.
-    if STATE.with_borrow(|s| s.looked.as_ref() == Some(&looked)) {
+    // up; a box with no accounts stays without until the caret leaves. A pending answer
+    // uses this latest position too.
+    if STATE.with_borrow_mut(|s| {
+        if s.looked.as_ref() == Some(&looked) {
+            s.looked_spot = Some(spot);
+            true
+        } else {
+            false
+        }
+    }) {
         if STATE.with_borrow(|s| s.up.as_ref().is_some_and(|u| u.tab == tab)) {
             place(spot);
         }
         return;
     }
-    STATE.with_borrow_mut(|s| s.looked = Some(looked));
+    let (field_generation, page_generation) = STATE.with_borrow_mut(|s| {
+        let field = next_field_generation(s, tab);
+        let page = page_generation(s, tab);
+        s.looked = Some(looked.clone());
+        s.looked_spot = Some(spot);
+        (field, page)
+    });
+    // Never leave the previous box's accounts clickable while this box is looked up.
+    lower_now(tab);
+    if !fills() || !passwords {
+        return;
+    }
     // Passwords only for a box that goes with one, and Search's rule for a box that
     // only might be a sign-in's: this host's own accounts, never the rest of the site's.
-    let mut kept: Vec<vault::Kept> = if fills() && passwords {
-        let bare = host.strip_prefix("www.").unwrap_or(&host);
-        vault::kept_matching(bare, wide)
-            .into_iter()
-            .filter(|k| !clear || k.clear)
-            .collect()
-    } else {
-        Vec::new()
+    let bare = host.strip_prefix("www.").unwrap_or(&host).to_owned();
+    let given = forms::given_name(tab, &host);
+    // Keychain matching can prompt or block; only plain values cross to the worker.
+    std::thread::spawn(move || {
+        let kept = field_accounts(vault::kept_matching(&bare, wide), clear, given.as_deref());
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            show_field_accounts(tab, &looked, field_generation, page_generation, kept);
+        });
+    });
+}
+
+/// Lands a field's background read on the main thread, if that field and page still own
+/// the list. The latest scroll position is read here rather than captured by the worker.
+fn show_field_accounts(
+    tab: TabId,
+    looked: &Looked,
+    field_generation: u64,
+    page_generation: u64,
+    kept: Vec<vault::Kept>,
+) {
+    let Some(spot) = STATE
+        .with_borrow(|s| field_answer_current(s, tab, field_generation, page_generation, looked))
+    else {
+        return;
     };
-    // The account whose name the step before was sent with comes first.
-    if let Some(given) = forms::given_name(tab, &host)
-        && let Some(at) = kept
-            .iter()
-            .position(|k| k.user.eq_ignore_ascii_case(&given))
-    {
-        let first = kept.remove(at);
-        kept.insert(0, first);
+    if active() != Some(tab) {
+        STATE.with_borrow_mut(|s| {
+            if field_answer_current(s, tab, field_generation, page_generation, looked).is_some() {
+                s.looked = None;
+                s.looked_spot = None;
+            }
+        });
+        return;
     }
-    kept.truncate(MOST);
+    let Some(web) = web::existing(tab) else {
+        return;
+    };
+    let Some((scheme, host)) = forms::page(&web) else {
+        return;
+    };
+    if host != looked.host
+        || (scheme == "http") != looked.clear
+        || (scheme != "https" && scheme != "http")
+    {
+        return;
+    }
     if kept.is_empty() {
         lower_now(tab);
         return;
@@ -204,9 +331,9 @@ pub fn field(
     STATE.with_borrow_mut(|s| {
         s.up = Some(Up {
             tab,
-            host,
-            clear,
-            name_only: name,
+            host: looked.host.clone(),
+            clear: looked.clear,
+            name_only: looked.name,
             logins: kept,
             shown: Instant::now(),
             hover: None,
@@ -238,24 +365,31 @@ pub fn autofill(tab: TabId, web: &WKWebView) {
     if done {
         return;
     }
+    // Marked before matching: the page tells again a moment later, and one page has only
+    // one lookup and fill in flight. Cleared if there is no account or the boxes refuse it.
+    let page_generation = STATE.with_borrow_mut(|s| {
+        let page = page_generation(s, tab);
+        s.filled.insert(tab, (host.clone(), clear));
+        page
+    });
     // A password form's accounts: the site's other hosts' too, as a focused box beside
     // a password is offered. A page over plain http only what was kept in the clear.
-    let bare = host.strip_prefix("www.").unwrap_or(&host);
-    let kept: Vec<vault::Kept> = vault::kept_matching(bare, true)
-        .into_iter()
-        .filter(|k| !clear || k.clear)
-        .collect();
-    let Some(first) = pick_for_autofill(&kept, forms::given_name(tab, &host).as_deref()) else {
-        return;
-    };
-    // Marked before the secret is read: the page tells again a moment later, and a
-    // second read for the same page fills nothing more. Cleared if the boxes refuse it.
-    STATE.with_borrow_mut(|s| {
-        s.filled.insert(tab, (host.clone(), clear));
-    });
+    let bare = host.strip_prefix("www.").unwrap_or(&host).to_owned();
+    let given = forms::given_name(tab, &host);
     std::thread::spawn(move || {
-        let login = vault::login(&first);
+        let kept: Vec<vault::Kept> = vault::kept_matching(&bare, true)
+            .into_iter()
+            .filter(|k| !clear || k.clear)
+            .collect();
+        let login = pick_for_autofill(&kept, given.as_deref())
+            .as_ref()
+            .and_then(vault::login);
         dispatch2::DispatchQueue::main().exec_async(move || {
+            if !STATE
+                .with_borrow(|s| autofill_answer_current(s, tab, page_generation, &host, clear))
+            {
+                return;
+            }
             let Some(login) = login else {
                 STATE.with_borrow_mut(|s| s.filled.remove(&tab));
                 return;
@@ -273,7 +407,14 @@ pub fn autofill(tab: TabId, web: &WKWebView) {
             }
             let user = login.user.clone();
             let password = login.password.clone();
+            let expected_host = host.clone();
             forms::autofill(&web, &user, &password, &now, &now_host, move |worked| {
+                let current = STATE.with_borrow(|s| {
+                    autofill_answer_current(s, tab, page_generation, &expected_host, clear)
+                });
+                if !current {
+                    return;
+                }
                 if worked {
                     vault::touch(&login);
                 } else {
@@ -300,14 +441,49 @@ fn pick_for_autofill(kept: &[vault::Kept], given: Option<&str>) -> Option<vault:
     Some(kept[0].clone())
 }
 
-/// A new document: it may fill itself in again.
-pub fn page_finished(tab: TabId) {
-    STATE.with_borrow_mut(|s| s.filled.remove(&tab));
+/// A new document is committed in the tab: it may fill itself in, and the reads the
+/// last document started — its form's, a box's — are inert from here, whenever their
+/// answers come.
+///
+/// This is the document's boundary, not the load finishing: a form the page's script
+/// found and is still reading for when the load finishes fills in after all, and a box
+/// the page focused itself keeps the list its read brings. The load finishing only
+/// judges a sign-in sent before it (`forms::page_finished`).
+pub fn committed(tab: TabId) {
+    STATE.with_borrow_mut(|s| commit(s, tab));
+    lower_now(tab);
 }
 
-/// A tab gone: its filled mark goes with it.
+fn commit(state: &mut State, tab: TabId) {
+    next_field_generation(state, tab);
+    next_page_generation(state, tab);
+    if state
+        .looked
+        .as_ref()
+        .is_some_and(|looked| looked.tab == tab)
+    {
+        state.looked = None;
+        state.looked_spot = None;
+    }
+    state.filled.remove(&tab);
+}
+
+/// A tab gone: its filled mark and answers go with it.
 pub fn forget_tab(tab: TabId) {
-    STATE.with_borrow_mut(|s| s.filled.remove(&tab));
+    STATE.with_borrow_mut(|s| forget(s, tab));
+}
+
+fn forget(state: &mut State, tab: TabId) {
+    state.filled.remove(&tab);
+    state.generations.remove(&tab);
+    if state
+        .looked
+        .as_ref()
+        .is_some_and(|looked| looked.tab == tab)
+    {
+        state.looked = None;
+        state.looked_spot = None;
+    }
 }
 
 /// The box's rect in the stage's points: CSS pixels times the page's zoom and
@@ -420,11 +596,22 @@ pub fn lower_now(tab: TabId) {
     }
 }
 
-/// Another tab came to the front, or none: the list goes.
+/// Another tab came to the front, or none: the list goes and its pending field answer
+/// may not reopen it. The next focus message looks the box up afresh.
 pub fn tab_changed() {
-    let up = STATE.with_borrow(|s| s.up.as_ref().map(|u| u.tab));
+    let front = active();
+    let up = STATE.with_borrow_mut(|s| {
+        if let Some(tab) = s.looked.as_ref().map(|looked| looked.tab)
+            && front != Some(tab)
+        {
+            next_field_generation(s, tab);
+            s.looked = None;
+            s.looked_spot = None;
+        }
+        s.up.as_ref().map(|u| u.tab)
+    });
     if let Some(tab) = up
-        && active() != Some(tab)
+        && front != Some(tab)
     {
         lower_now(tab);
     }
@@ -1068,5 +1255,182 @@ mod tests {
             "alice"
         );
         assert_eq!(pick_for_autofill(&kept, Some("carol")).unwrap().user, "bob");
+    }
+
+    #[test]
+    fn field_accounts_keep_vault_order_except_for_the_given_name() {
+        let mut many: Vec<vault::Kept> = (0..7).map(|n| kept(&format!("user{n}"))).collect();
+        many[1].clear = true;
+        let ordered = field_accounts(many.clone(), false, Some("USER4"));
+        assert_eq!(ordered.len(), MOST);
+        assert_eq!(ordered[0].user, "user4");
+        assert_eq!(ordered[1].user, "user0");
+        assert_eq!(ordered[2].user, "user1");
+
+        let clear = field_accounts(many, true, None);
+        assert_eq!(clear.len(), 1);
+        assert_eq!(clear[0].user, "user1");
+    }
+
+    #[test]
+    fn only_the_latest_field_on_the_same_page_accepts_an_answer() {
+        let tab = TabId(987_601);
+        let looked = Looked {
+            tab,
+            host: "example.com".to_owned(),
+            clear: false,
+            name: false,
+            wide: true,
+        };
+        let first_spot = NSRect::new(NSPoint::new(1.0, 2.0), NSSize::new(3.0, 4.0));
+        let latest_spot = NSRect::new(NSPoint::new(5.0, 6.0), NSSize::new(3.0, 4.0));
+        let mut state = State::default();
+        state
+            .generations
+            .insert(tab, Generations { field: 7, page: 11 });
+        state.looked = Some(looked.clone());
+        state.looked_spot = Some(latest_spot);
+
+        assert_eq!(
+            field_answer_current(&state, tab, 7, 11, &looked),
+            Some(latest_spot)
+        );
+        assert_ne!(first_spot, latest_spot);
+        assert!(field_answer_current(&state, tab, 6, 11, &looked).is_none());
+        assert!(field_answer_current(&state, tab, 7, 10, &looked).is_none());
+        assert!(field_answer_current(&state, TabId(987_602), 7, 11, &looked).is_none());
+        state.looked = None;
+        assert!(field_answer_current(&state, tab, 7, 11, &looked).is_none());
+    }
+
+    #[test]
+    fn an_old_autofill_callback_cannot_clear_or_touch_a_newer_page() {
+        let tab = TabId(987_603);
+        let mut state = State::default();
+        state
+            .generations
+            .insert(tab, Generations { field: 0, page: 4 });
+        state.filled.insert(tab, ("example.com".to_owned(), false));
+        assert!(autofill_answer_current(
+            &state,
+            tab,
+            4,
+            "example.com",
+            false
+        ));
+        assert!(!autofill_answer_current(
+            &state,
+            tab,
+            3,
+            "example.com",
+            false
+        ));
+        assert!(!autofill_answer_current(
+            &state,
+            tab,
+            4,
+            "other.example",
+            false
+        ));
+        assert!(!autofill_answer_current(
+            &state,
+            tab,
+            4,
+            "example.com",
+            true
+        ));
+    }
+
+    fn example(tab: TabId) -> Looked {
+        Looked {
+            tab,
+            host: "example.com".to_owned(),
+            clear: false,
+            name: false,
+            wide: true,
+        }
+    }
+
+    #[test]
+    fn a_committed_document_keeps_its_reads_in_flight_until_the_next_commit() {
+        let tab = TabId(987_604);
+        let spot = NSRect::new(NSPoint::new(1.0, 2.0), NSSize::new(3.0, 4.0));
+        let mut state = State::default();
+        commit(&mut state, tab);
+        let page = page_generation(&mut state, tab);
+        // The page's script found a form, and the page focused a box itself: both
+        // keychain reads are in flight.
+        state.filled.insert(tab, ("example.com".to_owned(), false));
+        let field = next_field_generation(&mut state, tab);
+        let looked = example(tab);
+        state.looked = Some(looked.clone());
+        state.looked_spot = Some(spot);
+        let live = |state: &State| {
+            (
+                field_answer_current(state, tab, field, page, &looked),
+                autofill_answer_current(state, tab, page, "example.com", false),
+            )
+        };
+        // An answer before the load has finished lands. So does one after: the load
+        // finishing judges a sign-in in forms, and changes nothing here — no id moves,
+        // the fill mark stays, the box is still the one looked up.
+        assert_eq!(live(&state), (Some(spot), true));
+        assert_eq!(page_generation(&mut state, tab), page);
+        assert_eq!(live(&state), (Some(spot), true));
+        // The next document committed is where they stop.
+        commit(&mut state, tab);
+        assert_eq!(live(&state), (None, false));
+        assert!(state.looked.is_none() && state.looked_spot.is_none());
+        assert!(!state.filled.contains_key(&tab));
+        assert_ne!(page_generation(&mut state, tab), page);
+    }
+
+    #[test]
+    fn a_forgotten_tabs_ids_are_never_given_to_its_successor() {
+        let tab = TabId(987_605);
+        let old_spot = NSRect::new(NSPoint::new(1.0, 2.0), NSSize::new(3.0, 4.0));
+        let new_spot = NSRect::new(NSPoint::new(5.0, 6.0), NSSize::new(3.0, 4.0));
+        let mut state = State::default();
+        commit(&mut state, tab);
+        let old_page = page_generation(&mut state, tab);
+        let old_field = next_field_generation(&mut state, tab);
+        state.filled.insert(tab, ("example.com".to_owned(), false));
+        state.looked = Some(example(tab));
+        state.looked_spot = Some(old_spot);
+
+        // The tab goes with its answers in flight, and one with the same id comes:
+        // same site, same box, a first document like the old one's.
+        forget(&mut state, tab);
+        assert!(!state.generations.contains_key(&tab));
+        commit(&mut state, tab);
+        let new_page = page_generation(&mut state, tab);
+        let new_field = next_field_generation(&mut state, tab);
+        state.filled.insert(tab, ("example.com".to_owned(), false));
+        let looked = example(tab);
+        state.looked = Some(looked.clone());
+        state.looked_spot = Some(new_spot);
+        assert_ne!(new_page, old_page);
+        assert_ne!(new_field, old_field);
+
+        // The old answers find nothing of theirs to land on; the new ones do.
+        assert!(
+            field_answer_current(&state, tab, old_field, old_page, &looked).is_none()
+                && field_answer_current(&state, tab, new_field, old_page, &looked).is_none()
+                && field_answer_current(&state, tab, old_field, new_page, &looked).is_none()
+        );
+        assert_eq!(
+            field_answer_current(&state, tab, new_field, new_page, &looked),
+            Some(new_spot)
+        );
+        assert!(
+            !autofill_answer_current(&state, tab, old_page, "example.com", false)
+                && autofill_answer_current(&state, tab, new_page, "example.com", false)
+        );
+
+        // Documents and fields in other tabs never share an id either.
+        let other = TabId(987_606);
+        commit(&mut state, other);
+        assert_ne!(page_generation(&mut state, other), new_page);
+        assert_ne!(next_field_generation(&mut state, other), new_field);
     }
 }

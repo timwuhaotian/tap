@@ -7,6 +7,43 @@ Info.plist.
 
 ## Unreleased
 
+## 0.3.24 — 2026-11-30
+
+### Fixed
+
+- Sleeping or closing a tab now protects edited input in every frame, and keeps the
+  tab awake whenever the check itself fails. A floating video returned in the
+  background no longer leaves its page above the tab selected later.
+- Shield's per-site pauses no longer change other open pages; pausing one YouTube
+  subdomain leaves the rest of YouTube blocked. Native popup windows are released
+  when their close button is used.
+- Hard reload waits for WebKit's cache removal to finish. A cancelled navigation or
+  a WebContent process ending invalidates the old reload instead of reloading later.
+- ⌘-click opens links from frames and `target=_blank` links in new tabs, with ⇧
+  choosing the foreground. Windows opened from a page use the current autoplay and
+  privacy settings.
+- Background notification requests no longer open an application-modal alert.
+  Turning Dusk off stays off; turning autoscroll off stops the active scroll loop.
+- A hard reload keeps another open page's shared favicon. Early download failures are
+  recorded and shown, while cancelling a save panel stays silent.
+- Old agent snapshots and old sign-in queries can no longer change a newer page.
+  Sign-in reads use generation IDs that survive sleeping and waking the same tab.
+- Crowded tab rows keep room for the active tab and editing field; the live pill no
+  longer jumps when another tab is selected mid-glide.
+
+### Performance
+
+- A stalled load stops requesting animation frames once its line is visually still;
+  a completed load still fades away. The tab row no longer runs an idle 20 Hz timer.
+- Foot-only address-bar frames reuse the last address and security state instead of
+  rebuilding them and the unseen capsule.
+- Reader article detection, page-find navigation, password-form observation and
+  multi-tab dragging avoid repeated scans and highlights.
+- Clean browser notifications skip the tab scan; session writes keep one pending
+  snapshot per file and cannot wait forever if the writer thread is unavailable.
+- History is pruned in memory as well as on disk. Sign-in Keychain reads leave the
+  main thread, and console messages are batched into one render per run-loop turn.
+
 ## 0.3.23 — 2026-11-29
 
 ### Fixed

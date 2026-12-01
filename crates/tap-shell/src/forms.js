@@ -2,14 +2,16 @@
 (function () {
   if (window.__tapForms) return;
 
+  var tracked = null;
   // The first visible password box.
   function passwordBox() {
     var boxes = document.querySelectorAll('input[type="password"]');
     for (var p = 0; p < boxes.length; p++) {
       var b = boxes[p];
       var r = b.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) return b;
+      if (r.width > 0 && r.height > 0) { tracked = b; return b; }
     }
+    tracked = null;
     return null;
   }
 
@@ -290,8 +292,8 @@
   }, true);
 
   var told = false;
-  function tell() {
-    if (told || !passwordBox()) return;
+  function tell(box) {
+    if (told || !(box || passwordBox())) return;
     told = true;
     window.webkit.messageHandlers.tapForms.postMessage({ kind: 'form' });
   }
@@ -304,25 +306,56 @@
   // The boxes going away without a new page — a sign-in done in place —
   // is the other way a sign-in shows it took.
   //
-  // Looked at a quarter of a second after the page changes, not at every
-  // change: a chat writing out its answer changes the page on every word,
-  // and looking for the boxes each time — through the whole page — made
-  // a long conversation slower with every word it wrote (3,000 words:
-  // 0.3 s without this, up to 3.7 s with it, and climbing).
+  // Only a changed subtree that can hold a password schedules a look, a
+  // quarter of a second later: a chat writing out its answer changes the
+  // page on every word, and looking for boxes through the whole page each
+  // time made a long conversation slower with every word it wrote.
+  //
+  // Each such change starts the quarter second over and drops whatever the
+  // last look was settling: a box back while a going-away was about to be
+  // called a sign-in makes that verdict moot, and only the last change of a
+  // run is settled, the quarter second and 400 ms after it.
   var settling = null, looking = null;
   function look() {
     looking = null;
-    if (!told) { tell(); return; }
-    if (passwordBox()) return;
+    var box = passwordBox();
+    if (box) {
+      // A box come back after the page said it had none: told again, as a
+      // page's first form is. One that came and went in the same run is not.
+      tell(box);
+      return;
+    }
     told = false;
     clearTimeout(settling);
     settling = setTimeout(function () {
+      settling = null;
       if (passwordBox()) return;
       window.webkit.messageHandlers.tapForms.postMessage({ kind: 'settled' });
     }, 400);
   }
-  new MutationObserver(function () {
-    if (!looking) looking = setTimeout(look, 250);
+  function passwordWithin(node) {
+    return !!(node && node.nodeType === 1 &&
+      (node.matches('input[type="password"]') || node.querySelector('input[type="password"]')));
+  }
+  function passwordChanged(nodes, removed) {
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (passwordWithin(node) || removed && tracked &&
+          (node === tracked || node.nodeType === 1 && node.contains(tracked))) return true;
+    }
+    return false;
+  }
+  new MutationObserver(function (records) {
+    for (var i = 0; i < records.length; i++) {
+      if (passwordChanged(records[i].addedNodes, false) ||
+          passwordChanged(records[i].removedNodes, true)) {
+        clearTimeout(settling);
+        settling = null;
+        clearTimeout(looking);
+        looking = setTimeout(look, 250);
+        return;
+      }
+    }
   }).observe(document.documentElement, { childList: true, subtree: true });
 
   // Whether the caret is somewhere on the page that takes typing.

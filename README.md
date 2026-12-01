@@ -36,14 +36,18 @@ with its own name and icon, and with fixes of its own.
 - **Tabs across the top**, with the traffic lights in the row: ⌘T, ⌘W, ⇧⌘T, ⌃Tab,
   ⌘1–⌘9, links opened behind the page with ⌘-click, and a × on tabs wide enough to
   show it. The active tab glides wider to keep its × in a crowded row, its title and
-  × fading in as it goes, even while editing. Each tab's site icon moves with it, from
+  × fading in as it goes, even while editing. ⌘-click also opens links from frames and
+  `target=_blank` links in new tabs, with ⇧ choosing the foreground. Each tab's site icon moves with it, from
   the middle of a narrow tab to beside its title (including sites whose only icon is
   an SVG); blank cached icons are fetched again. However many tabs
   there are they narrow to fit the row, as in Chrome, and never scroll.
 - **An address bar** under the tabs, with back, forward and reload on its left: the
   page's address, a lock or a "Not secure" warning, the certificate a click away, and
   the load's progress as a line that glides forward and fades once the page is in.
-  Settings can hide it. ⇧⌘R hard-reloads the page, clearing the cache first.
+  Settings can hide it. ⇧⌘R hard-reloads the page after clearing the cache.
+- **Shield blocks ads and trackers per site**: pausing it on one site or YouTube
+  subdomain leaves other open pages protected. Dusk turns off completely when disabled;
+  turning middle-button autoscroll off stops the active scroll.
 - **A star in the address bar** keeps the page you are on, or lets it go (⇧⌘B), and
   the list beside it says what is kept and takes you there. A folder that came from
   another browser is kept too, with its places under it.
@@ -83,7 +87,8 @@ with its own name and icon, and with fixes of its own.
   from a sign-in box you click into, one click switching to another; after a
   sign-in that took, Tap offers to save or update the password, the offer hanging
   at the top of the page where you cannot miss it (or never ask on that site).
-  Sign-in detection avoids unnecessary input scans as pages change. A page sent
+  Sign-in detection avoids unnecessary input scans as pages change, and account
+  lookups leave the main thread. A page sent
   over plain http is only ever offered what was kept from one.
 - **Your profile on your other Mac.** File › Export Tap Profile… writes one offline
   file of your tabs and their groups, history, bookmarks and settings, and offers it to
@@ -95,11 +100,13 @@ with its own name and icon, and with fixes of its own.
 - **Tabs come back** where you left them, and cost nothing until you look at them.
 - **Tabs you aren't using sleep** after half an hour and give their memory back; they
   wake on the same page, with Back and the scroll position. Never a tab playing sound,
-  on a call, downloading or holding something you typed.
-- **Find on page** (⌘F) with a live "3 of 17", Match Case and Whole Words.
+  on a call, downloading or holding something you typed. Every frame is checked, and a
+  failed check keeps the tab awake.
+- **Find on page** (⌘F) with a live "3 of 17", Match Case and Whole Words. Moving
+  between matches updates only the current highlight.
 - **Downloads** into Downloads, under their own names; the door in the tab row fills
   a ring as they come in (turning while a file says no size), says when one failed
-  and why, and each file carries its own progress bar in the Finder. Click the door
+  and why, including a failure before a save location is chosen, and each file carries its own progress bar in the Finder. Click the door
   (or press ⇧⌘J) for a card of what came down: the files coming in, with their bars
   and their bytes and a cross to stop one, and the ones that came, newest first. A
   file you asked for flies from your pointer to the door, and the door takes it.

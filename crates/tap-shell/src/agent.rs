@@ -11,8 +11,9 @@
 //! Not `agents.rs`: that installs the `tap` command and the skill; this drives pages.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
+    ptr,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -46,7 +47,8 @@ const TEXT: &str = "document.body ? document.body.innerText : ''";
 
 /// The name the hello script posts to.
 const HANDLER: &str = "tapAgent";
-/// Frames kept per tab; a page with more still answers through its first ones.
+/// Frames kept per tab; a snapshot's list stops at this many, a look at what the
+/// page holds keeps every one.
 const MOST_FRAMES: usize = 32;
 /// Controls listed in one snapshot, across all frames, as the script caps one frame.
 const LIMIT: usize = 400;
@@ -59,6 +61,20 @@ struct Frame {
     handle: Retained<WKFrameInfo>,
     url: String,
     token: String,
+}
+
+/// The main document a snapshot belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Document {
+    generation: u64,
+    token: String,
+}
+
+/// One snapshot request in one main document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Snapshot {
+    document: Option<Document>,
+    serial: u64,
 }
 
 /// Where a snapshot's control lives: the main frame, or one that said hello.
@@ -75,8 +91,17 @@ enum Route {
 thread_local! {
     /// The subframes that said hello, per tab, oldest first.
     static FRAMES: RefCell<HashMap<TabId, Vec<Frame>>> = RefCell::new(HashMap::new());
+    /// Every frame that said hello in the tab's current document, oldest first, with
+    /// no cap: a look at what is typed must reach the last frame of a page with many.
+    static EVERY_FRAME: RefCell<HashMap<TabId, Vec<Retained<WKFrameInfo>>>> =
+        RefCell::new(HashMap::new());
     /// Where the last snapshot's controls live, per tab, in ref order.
     static ROUTES: RefCell<HashMap<TabId, Vec<Route>>> = RefCell::new(HashMap::new());
+    /// The main document's generation and hello token, per tab.
+    static DOCUMENTS: RefCell<HashMap<TabId, Document>> = RefCell::new(HashMap::new());
+    /// The newest snapshot asked for each tab; only it may install routes.
+    static LATEST: RefCell<HashMap<TabId, u64>> = RefCell::new(HashMap::new());
+    static NEXT_SNAPSHOT: Cell<u64> = const { Cell::new(0) };
 }
 
 define_class!(
@@ -143,19 +168,40 @@ fn received(message: &WKScriptMessage) {
     if main {
         // A new document: its frames will say hello in turn, and the last
         // snapshot's routes point at the last document's frames.
+        DOCUMENTS.with_borrow_mut(|all| {
+            let generation = all
+                .get(&tab)
+                .map_or(0, |document| document.generation.wrapping_add(1));
+            all.insert(
+                tab,
+                Document {
+                    generation,
+                    token: text("token"),
+                },
+            );
+        });
+        LATEST.with_borrow_mut(|all| all.remove(&tab));
         FRAMES.with_borrow_mut(|all| all.insert(tab, Vec::new()));
+        EVERY_FRAME.with_borrow_mut(|all| all.insert(tab, Vec::new()));
         ROUTES.with_borrow_mut(|all| all.remove(&tab));
     } else {
         FRAMES.with_borrow_mut(|all| {
-            let frames = all.entry(tab).or_default();
-            if frames.len() < MOST_FRAMES {
-                frames.push(Frame {
-                    handle: frame,
-                    url: text("url"),
-                    token: text("token"),
-                });
-            }
+            hear(all.entry(tab).or_default(), true, || Frame {
+                handle: frame.clone(),
+                url: text("url"),
+                token: text("token"),
+            });
         });
+        EVERY_FRAME.with_borrow_mut(|all| hear(all.entry(tab).or_default(), false, || frame));
+    }
+}
+
+/// Keeps a frame that said hello. Capped, the list stops at [`MOST_FRAMES`]: a
+/// snapshot's answers come from the first frames of a page with many. Uncapped, every
+/// frame is kept: a look at what is typed can't leave the last one unasked.
+fn hear<T>(frames: &mut Vec<T>, capped: bool, frame: impl FnOnce() -> T) {
+    if !capped || frames.len() < MOST_FRAMES {
+        frames.push(frame());
     }
 }
 
@@ -187,27 +233,51 @@ pub fn frames(tab: TabId) -> Vec<Retained<WKFrameInfo>> {
     })
 }
 
+/// Every frame that said hello in the tab's current document, oldest first, with no
+/// snapshot's cap: for a look that must reach the last frame of a page with many.
+pub fn all_frames(tab: TabId) -> Vec<Retained<WKFrameInfo>> {
+    EVERY_FRAME.with_borrow(|all| all.get(&tab).cloned().unwrap_or_default())
+}
+
+/// A frame that can't be asked any more (it left the page): out of
+/// [`all_frames`], so the next look doesn't wait on it. One that comes back says
+/// hello again.
+pub fn frame_unavailable(tab: TabId, frame: &WKFrameInfo) {
+    EVERY_FRAME.with_borrow_mut(|all| {
+        if let Some(frames) = all.get_mut(&tab) {
+            frames.retain(|kept| !ptr::eq(Retained::as_ptr(kept), ptr::from_ref(frame)));
+        }
+    });
+}
+
 /// The tab's page went: its frames and routes go with it.
 pub fn forget(tab: TabId) {
     FRAMES.with_borrow_mut(|all| all.remove(&tab));
+    EVERY_FRAME.with_borrow_mut(|all| all.remove(&tab));
     ROUTES.with_borrow_mut(|all| all.remove(&tab));
+    DOCUMENTS.with_borrow_mut(|all| all.remove(&tab));
+    LATEST.with_borrow_mut(|all| all.remove(&tab));
 }
 
 /// A snapshot coming in: the main answer, one slot per frame asked, and replies left.
 struct Gathering {
     reply: Option<bench::Reply>,
+    request: Snapshot,
+    frame_tokens: Vec<String>,
     main: Option<Value>,
     subs: Vec<Option<Value>>,
     left: usize,
 }
 
 impl Gathering {
-    fn new(frames: usize, reply: bench::Reply) -> Self {
+    fn new(request: Snapshot, frames: &[Frame], reply: bench::Reply) -> Self {
         Self {
             reply: Some(reply),
+            request,
+            frame_tokens: frames.iter().map(|frame| frame.token.clone()).collect(),
             main: None,
-            subs: vec![None; frames],
-            left: frames + 1,
+            subs: vec![None; frames.len()],
+            left: frames.len() + 1,
         }
     }
 }
@@ -216,7 +286,17 @@ impl Gathering {
 /// then each subframe's in the order it said hello, renumbered `e1` up.
 pub fn snapshot(id: TabId, web: &WKWebView, reply: bench::Reply) {
     let frames = FRAMES.with_borrow(|all| all.get(&id).cloned().unwrap_or_default());
-    let shared = Arc::new(Mutex::new(Gathering::new(frames.len(), reply)));
+    let serial = NEXT_SNAPSHOT.with(|next| {
+        let serial = next.get().wrapping_add(1);
+        next.set(serial);
+        serial
+    });
+    LATEST.with_borrow_mut(|all| all.insert(id, serial));
+    let request = Snapshot {
+        document: DOCUMENTS.with_borrow(|all| all.get(&id).cloned()),
+        serial,
+    };
+    let shared = Arc::new(Mutex::new(Gathering::new(request, &frames, reply)));
     {
         let shared = Arc::clone(&shared);
         web::call_in_frame(
@@ -263,59 +343,122 @@ fn land(id: TabId, shared: &Arc<Mutex<Gathering>>, slot: Option<usize>, answer: 
     }
 }
 
-/// Merges what came in: stale frames (gone, or wearing an older document's mark)
-/// are dropped, and what is left is renumbered into one list with its routes.
+/// What a current snapshot may install, and which of its asked frames went.
+#[derive(Debug)]
+struct Completion {
+    answer: Value,
+    routes: Vec<Route>,
+    dropped: Vec<usize>,
+}
+
+fn snapshot_changed() -> Value {
+    json!({ "error": "the page changed while taking a snapshot: take a snapshot again" })
+}
+
+/// Checks a completed request against the document and frames that are current now.
+/// A request may remove only the exact frame tokens it asked; newer frames are not its
+/// replies to judge. The returned frame indices account for the dropped entries.
+fn complete_snapshot(
+    expected: &Snapshot,
+    current: &Snapshot,
+    main: Option<&Value>,
+    frame_tokens: &[String],
+    current_frames: &[String],
+    subs: &[Option<Value>],
+) -> Result<Completion, Value> {
+    if expected != current {
+        return Err(snapshot_changed());
+    }
+    if let (Some(document), Some(main)) = (&expected.document, main)
+        && main.get("token").and_then(Value::as_str) != Some(document.token.as_str())
+    {
+        return Err(snapshot_changed());
+    }
+    let mut kept: Vec<(usize, String, &Value)> = Vec::new();
+    let mut dropped = Vec::new();
+    for (index, sub) in subs.iter().enumerate() {
+        let Some(asked) = frame_tokens.get(index).map(String::as_str) else {
+            continue;
+        };
+        // Where that frame stands now is looked up by its mark: between the asking
+        // and the answering, frames went (an act that lost one) and the rest moved
+        // up, so the place it had when asked says nothing.
+        let Some(at) = current_frames.iter().position(|token| token == asked) else {
+            continue;
+        };
+        let answer = sub
+            .as_ref()
+            .filter(|answer| answer.get("token").and_then(Value::as_str) == Some(asked));
+        match answer {
+            Some(answer) => kept.push((at, asked.to_owned(), answer)),
+            None => dropped.push(at),
+        }
+    }
+    // Routes point at where each kept frame stands after the dropped went.
+    let subs: Vec<(usize, &str, &Value)> = kept
+        .iter()
+        .map(|(at, token, sub)| {
+            let before = dropped.iter().filter(|dropped| **dropped < *at).count();
+            (*at - before, token.as_str(), *sub)
+        })
+        .collect();
+    let (answer, routes) = merge(main, &subs);
+    Ok(Completion {
+        answer,
+        routes,
+        dropped,
+    })
+}
+
+/// Merges what came in only if this is still the newest request in the same main
+/// document. Old callbacks answer their caller but cannot touch new frames or routes.
 fn finish(id: TabId, shared: &Arc<Mutex<Gathering>>) {
-    let (Some(reply), main, subs) = ({
+    let (Some(reply), request, frame_tokens, main, subs) = ({
         let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
         (
             shared.reply.take(),
+            shared.request.clone(),
+            std::mem::take(&mut shared.frame_tokens),
             shared.main.take(),
             std::mem::take(&mut shared.subs),
         )
     }) else {
         return;
     };
-    // Frames that never answered, or answered for another document (a frame that
-    // said hello twice answers twice; only the latest mark counts), go: indices
-    // below a dropped one move down, so the dropped go from the top down.
-    let mut kept: Vec<(usize, String, &Value)> = Vec::new();
-    FRAMES.with_borrow_mut(|all| {
-        let frames = all.get_mut(&id);
-        let mut dropped = Vec::new();
-        for (index, sub) in subs.iter().enumerate() {
-            let entry = frames.as_ref().and_then(|f| f.get(index));
-            let token = sub
-                .as_ref()
-                .and_then(|v| v.get("token"))
-                .and_then(Value::as_str);
-            match (entry, token, sub.as_ref()) {
-                (Some(entry), Some(token), Some(answer)) if token == entry.token => {
-                    kept.push((index, entry.token.clone(), answer));
-                }
-                _ => dropped.push(index),
-            }
+    let current = Snapshot {
+        document: DOCUMENTS.with_borrow(|all| all.get(&id).cloned()),
+        serial: LATEST.with_borrow(|all| all.get(&id).copied().unwrap_or(0)),
+    };
+    let current_frames: Vec<String> = FRAMES.with_borrow(|all| {
+        all.get(&id)
+            .map(|frames| frames.iter().map(|frame| frame.token.clone()).collect())
+            .unwrap_or_default()
+    });
+    let completed = match complete_snapshot(
+        &request,
+        &current,
+        main.as_ref(),
+        &frame_tokens,
+        &current_frames,
+        &subs,
+    ) {
+        Ok(completed) => completed,
+        Err(answer) => {
+            reply.say(answer);
+            return;
         }
-        if let Some(frames) = frames {
-            for index in dropped.into_iter().rev() {
-                if index < frames.len() {
-                    frames.remove(index);
+    };
+    FRAMES.with_borrow_mut(|all| {
+        if let Some(frames) = all.get_mut(&id) {
+            for index in completed.dropped.iter().rev() {
+                if *index < frames.len() {
+                    frames.remove(*index);
                 }
             }
         }
     });
-    // Routes point at where each kept frame stands after the dropped went.
-    let mut at: HashMap<usize, usize> = HashMap::new();
-    for (next, (index, _, _)) in kept.iter().enumerate() {
-        at.insert(*index, next);
-    }
-    let subs: Vec<(usize, &str, &Value)> = kept
-        .iter()
-        .map(|(index, token, sub)| (*at.get(index).unwrap_or(&0), token.as_str(), *sub))
-        .collect();
-    let (answer, routes) = merge(main.as_ref(), &subs);
-    ROUTES.with_borrow_mut(|all| all.insert(id, routes));
-    reply.say(answer);
+    ROUTES.with_borrow_mut(|all| all.insert(id, completed.routes));
+    reply.say(completed.answer);
 }
 
 /// One snapshot's answers as the bench answers them, with where each control lives.
@@ -649,6 +792,194 @@ mod tests {
             answer["controls"][399]["ref"],
             json!("e400"),
             "renumbered across the join"
+        );
+    }
+
+    fn document(generation: u64, token: &str) -> Document {
+        Document {
+            generation,
+            token: token.to_owned(),
+        }
+    }
+
+    fn request(document: Document, serial: u64) -> Snapshot {
+        Snapshot {
+            document: Some(document),
+            serial,
+        }
+    }
+
+    fn answer(token: &str, name: &str) -> Value {
+        json!({
+            "url": "https://shop.example/", "title": "Shop", "token": token,
+            "controls": [control("e1", name)], "more": 0,
+        })
+    }
+
+    #[test]
+    fn an_old_snapshot_cannot_finish_into_a_new_document() {
+        let old = request(document(1, "main"), 1);
+        let new = request(document(2, "main"), 1);
+        let current_frames = vec!["new-frame".to_owned()];
+        let error = complete_snapshot(
+            &old,
+            &new,
+            Some(&answer("main", "Old")),
+            &["old-frame".to_owned()],
+            &current_frames,
+            &[Some(answer("old-frame", "Old frame"))],
+        )
+        .unwrap_err();
+        assert!(error["error"].as_str().unwrap().contains("page changed"));
+        assert_eq!(current_frames, vec!["new-frame"]);
+    }
+
+    #[test]
+    fn an_older_interleaved_snapshot_cannot_replace_the_new_one() {
+        let document = document(1, "main");
+        let old = request(document.clone(), 1);
+        let new = request(document, 2);
+        let completed =
+            complete_snapshot(&new, &new, Some(&answer("main", "New")), &[], &[], &[]).unwrap();
+        assert_eq!(completed.answer["controls"][0]["name"], json!("New"));
+        assert_eq!(completed.routes, vec![Route::Main("e1".to_owned())]);
+        assert!(
+            complete_snapshot(&old, &new, Some(&answer("main", "Old")), &[], &[], &[]).is_err(),
+            "a late finish from the older request must not install its routes"
+        );
+    }
+
+    #[test]
+    fn a_main_answer_must_wear_the_requested_documents_token() {
+        let request = request(document(1, "main-new"), 1);
+        let error = complete_snapshot(
+            &request,
+            &request,
+            Some(&answer("main-old", "Old")),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap_err();
+        assert!(error["error"].as_str().unwrap().contains("page changed"));
+    }
+
+    #[test]
+    fn a_stale_frame_answer_never_removes_a_different_current_frame() {
+        let request = request(document(1, "main"), 1);
+        let completed = complete_snapshot(
+            &request,
+            &request,
+            Some(&answer("main", "Top")),
+            &["old-frame".to_owned(), "kept-frame".to_owned()],
+            &["new-frame".to_owned(), "kept-frame".to_owned()],
+            &[
+                Some(answer("old-frame", "Old frame")),
+                Some(answer("kept-frame", "Kept frame")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(completed.dropped.len(), 0);
+        assert_eq!(
+            completed.routes,
+            vec![
+                Route::Main("e1".to_owned()),
+                Route::Frame {
+                    frame: 1,
+                    token: "kept-frame".to_owned(),
+                    local: "e1".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_answer_drops_only_the_frame_the_snapshot_asked() {
+        let request = request(document(1, "main"), 1);
+        let completed = complete_snapshot(
+            &request,
+            &request,
+            Some(&answer("main", "Top")),
+            &["old-frame".to_owned()],
+            &["old-frame".to_owned(), "new-frame".to_owned()],
+            &[None],
+        )
+        .unwrap();
+        assert_eq!(completed.dropped, vec![0]);
+        assert_eq!(completed.routes, vec![Route::Main("e1".to_owned())]);
+    }
+
+    #[test]
+    fn a_snapshot_hears_the_first_frames_and_a_look_at_the_page_hears_every_one() {
+        let mut snapshot: Vec<usize> = Vec::new();
+        let mut every: Vec<usize> = Vec::new();
+        for frame in 0..40 {
+            hear(&mut snapshot, true, || frame);
+            hear(&mut every, false, || frame);
+        }
+        assert_eq!(snapshot.len(), MOST_FRAMES);
+        assert_eq!(snapshot.last(), Some(&(MOST_FRAMES - 1)));
+        assert_eq!(every, (0..40).collect::<Vec<usize>>());
+    }
+
+    #[test]
+    fn a_frame_the_act_lost_moves_the_rest_up_and_their_answers_follow() {
+        // Asked of [A, B]; by the time both answered, an act lost A: [B].
+        let request = request(document(1, "main"), 1);
+        let completed = complete_snapshot(
+            &request,
+            &request,
+            Some(&answer("main", "Top")),
+            &["A".to_owned(), "B".to_owned()],
+            &["B".to_owned()],
+            &[Some(answer("A", "Gone")), Some(answer("B", "Kept"))],
+        )
+        .unwrap();
+        assert_eq!(completed.dropped, Vec::<usize>::new());
+        assert_eq!(
+            completed.answer["controls"].as_array().map(Vec::len),
+            Some(2),
+            "the main control and B's"
+        );
+        assert_eq!(completed.answer["controls"][1]["name"], json!("Kept"));
+        assert_eq!(
+            completed.routes,
+            vec![
+                Route::Main("e1".to_owned()),
+                Route::Frame {
+                    frame: 0,
+                    token: "B".to_owned(),
+                    local: "e1".to_owned(),
+                },
+            ],
+            "B's controls route to where B stands now"
+        );
+    }
+
+    #[test]
+    fn a_silent_frame_is_dropped_where_it_stands_now() {
+        // Asked of [A, B, C]; A went, so they stand [B, C], and B never answered.
+        let request = request(document(1, "main"), 1);
+        let completed = complete_snapshot(
+            &request,
+            &request,
+            Some(&answer("main", "Top")),
+            &["A".to_owned(), "B".to_owned(), "C".to_owned()],
+            &["B".to_owned(), "C".to_owned()],
+            &[None, None, Some(answer("C", "Kept"))],
+        )
+        .unwrap();
+        assert_eq!(completed.dropped, vec![0], "B, at 0 now, not C");
+        assert_eq!(
+            completed.routes,
+            vec![
+                Route::Main("e1".to_owned()),
+                Route::Frame {
+                    frame: 0,
+                    token: "C".to_owned(),
+                    local: "e1".to_owned(),
+                },
+            ]
         );
     }
 

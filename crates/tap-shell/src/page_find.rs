@@ -174,3 +174,236 @@ fn native(web: &WKWebView, ask: &Ask) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one executable end-to-end fixture
+    fn navigation_repaints_only_current_and_new_matches() {
+        let fixture = r"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+function makePage(text) {
+  const counts = {
+    allAdd: 0, allClear: 0, currentAdd: 0, currentClear: 0, textReads: 0
+  };
+  class Highlight extends Set {
+    add(range) {
+      counts[this.priority === 1 ? 'currentAdd' : 'allAdd']++;
+      return super.add(range);
+    }
+    clear() {
+      counts[this.priority === 1 ? 'currentClear' : 'allClear']++;
+      super.clear();
+    }
+  }
+  class StyleSheet { replaceSync() {} }
+  class Observer {
+    constructor(callback) { this.callback = callback; this.records = []; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { const records = this.records; this.records = []; return records; }
+  }
+  class Range {
+    setStart(node, offset) { this.startContainer = node; this.startOffset = offset; }
+    setEnd(node, offset) { this.endContainer = node; this.endOffset = offset; }
+    getClientRects() { return [{ width: 1, height: 1 }]; }
+    getBoundingClientRect() { return { top: 10, bottom: 20, left: 10, right: 20 }; }
+    compareBoundaryPoints(edge, other) {
+      const left = edge === 0 ? this.startOffset : this.endOffset;
+      const right = edge === 0 ? other.startOffset : other.endOffset;
+      return left === right ? 0 : left < right ? -1 : 1;
+    }
+    cloneRange() {
+      const copy = new Range();
+      copy.setStart(this.startContainer, this.startOffset);
+      copy.setEnd(this.endContainer, this.endOffset);
+      return copy;
+    }
+  }
+
+  const documentElement = { nodeType: 1, localName: 'html' };
+  const textNode = {
+    nodeType: 3,
+    parentElement: null,
+    get nodeValue() { counts.textReads++; return text; }
+  };
+  const body = {
+    nodeType: 1,
+    localName: 'body',
+    hidden: false,
+    parentElement: documentElement,
+    firstChild: textNode,
+    hasAttribute: () => false,
+    getAttribute: () => null
+  };
+  textNode.parentElement = body;
+  const selection = {
+    rangeCount: 0,
+    ranges: [],
+    removeAllRanges() { this.ranges = []; this.rangeCount = 0; },
+    addRange(range) { this.ranges = [range]; this.rangeCount = 1; },
+    getRangeAt(index) { return this.ranges[index]; }
+  };
+  const document = {
+    contentType: 'text/html',
+    documentElement,
+    body,
+    adoptedStyleSheets: [],
+    scrollingElement: { scrollTop: 0, scrollLeft: 0 },
+    createRange: () => new Range()
+  };
+  const window = {
+    document,
+    frames: [],
+    Highlight,
+    CSSStyleSheet: StyleSheet,
+    MutationObserver: Observer,
+    CSS: { highlights: new Map() },
+    innerHeight: 1000,
+    innerWidth: 1000,
+    frameElement: null,
+    getComputedStyle: () => ({
+      display: 'block', visibility: 'visible', opacity: '1', overflowY: '', overflowX: ''
+    }),
+    getSelection: () => selection
+  };
+  window.parent = window;
+  document.defaultView = window;
+  const context = vm.createContext({
+    document, window, Highlight,
+    query: 'tap', matchCase: false, wholeWords: false, steps: 0, limit: 1000, generation: 1
+  });
+  async function ask(options = {}) {
+    for (const [key, value] of Object.entries(options)) context[key] = value;
+    return vm.runInContext(`(async () => {\n${pageFindSource}\n})()`, context);
+  }
+  return {
+    ask, counts, window,
+    state: () => vm.runInContext('globalThis.__tapPageFindState_v2', context)
+  };
+}
+
+(async () => {
+  const page = makePage('tap tap tap');
+  const highlights = () => page.state().highlights.get(page.window);
+  let result = await page.ask();
+  assert.equal(result.count, 3);
+  assert.equal(result.index, 1);
+  assert.equal(page.counts.textReads, 1);
+  assert.equal(page.counts.allAdd, 3);
+  assert.equal(page.counts.allClear, 0);
+  assert.equal(highlights().all.size, 3);
+  assert.equal([...highlights().current][0].startOffset, 0);
+
+  result = await page.ask({ steps: 1 });
+  assert.equal(result.count, 3);
+  assert.equal(result.index, 2);
+  assert.equal(page.counts.textReads, 1, 'Next does not rebuild the DOM runs');
+  assert.equal(page.counts.allAdd, 3, 'Next does not add every match again');
+  assert.equal(page.counts.allClear, 0, 'Next does not clear every match');
+  assert.equal(page.counts.currentClear, 1);
+  assert.equal(page.counts.currentAdd, 2);
+  assert.equal(highlights().all.size, 3);
+  assert.equal([...highlights().current][0].startOffset, 4);
+
+  result = await page.ask({ steps: -1 });
+  assert.equal(result.index, 1);
+  assert.equal(page.counts.allAdd, 3, 'Previous leaves the match highlight alone');
+  assert.equal(page.counts.allClear, 0);
+  assert.equal([...highlights().current][0].startOffset, 0);
+
+  result = await page.ask({ steps: 0, query: 'Tap' });
+  assert.equal(result.index, 1);
+  assert.equal(page.counts.textReads, 1, 'a spec change reuses clean DOM runs');
+  assert.equal(page.counts.allClear, 1, 'a changed query fully repaints');
+  assert.equal(page.counts.allAdd, 6);
+  assert.equal(highlights().all.size, 3);
+
+  page.state().observers[0].records.push({ type: 'characterData' });
+  result = await page.ask({ steps: 1 });
+  assert.equal(result.index, 2);
+  assert.equal(page.counts.textReads, 2, 'a DOM change rebuilds the runs');
+  assert.equal(page.counts.allClear, 2, 'a rebuilt result fully repaints');
+  assert.equal(page.counts.allAdd, 9);
+  assert.equal(highlights().all.size, 3);
+  assert.equal([...highlights().current][0].startOffset, 4);
+
+  result = await page.ask({ query: '', steps: 0, generation: 2 });
+  assert.equal(result.count, 0);
+  assert.equal(page.counts.allClear, 3, 'close clears all matches');
+  assert.equal(highlights().all.size, 0);
+  assert.equal(highlights().current.size, 0);
+  assert.equal(page.state().matches.length, 0);
+
+  const lazy = makePage('tap tap tap');
+  result = await lazy.ask({ limit: 2 });
+  assert.equal(result.count, 2);
+  assert.equal(result.more, true);
+  assert.equal(lazy.counts.allAdd, 2);
+  result = await lazy.ask({ steps: 1 });
+  assert.equal(result.index, 2);
+  assert.equal(lazy.counts.allAdd, 2);
+  result = await lazy.ask({ steps: 1 });
+  assert.equal(result.count, 3);
+  assert.equal(result.index, 3);
+  assert.equal(lazy.counts.allClear, 0, 'lazy collection does not repaint old matches');
+  assert.equal(lazy.counts.allAdd, 3, 'only the newly collected match is painted');
+  assert.equal(lazy.state().highlights.get(lazy.window).all.size, 3);
+
+  // The page drops the sheet and the names between two steps: the next one
+  // puts them back without clearing or adding the ranges again.
+  const wiped = makePage('tap tap tap');
+  result = await wiped.ask();
+  assert.equal(result.count, 3);
+  wiped.window.document.adoptedStyleSheets = [];
+  wiped.window.CSS.highlights.clear();
+  result = await wiped.ask({ steps: 1 });
+  assert.equal(result.index, 2);
+  assert.equal(wiped.counts.textReads, 1, 'a wiped registration does not rebuild the runs');
+  assert.equal(wiped.counts.allClear, 0, 'the matches are not cleared');
+  assert.equal(wiped.counts.allAdd, 3, 'the matches are not added again');
+  const restored = wiped.state().highlights.get(wiped.window);
+  assert.ok(wiped.window.document.adoptedStyleSheets.includes(restored.sheet));
+  assert.equal(wiped.window.CSS.highlights.get('tap-find-match'), restored.all);
+  assert.equal(wiped.window.CSS.highlights.get('tap-find-current'), restored.current);
+  assert.equal(restored.all.size, 3);
+  assert.equal([...restored.current][0].startOffset, 4);
+
+  // A page that installs its own sheet and its own highlight under the name
+  // keeps its sheet, and the name comes back to the matches.
+  const own = new wiped.window.CSSStyleSheet();
+  wiped.window.document.adoptedStyleSheets = [own];
+  wiped.window.CSS.highlights.set('tap-find-match', new wiped.window.Highlight());
+  result = await wiped.ask({ steps: -1 });
+  assert.equal(result.index, 1);
+  const sheets = wiped.window.document.adoptedStyleSheets;
+  assert.equal(sheets.length, 2, 'the page keeps its own sheet, and Tap adds its own after it');
+  assert.equal(sheets[0], own);
+  assert.equal(sheets[1], restored.sheet);
+  assert.equal(wiped.window.CSS.highlights.get('tap-find-match'), restored.all);
+  assert.equal(wiped.counts.allClear, 0, 'Previous leaves the match highlight alone');
+  assert.equal(wiped.counts.allAdd, 3);
+  assert.equal(restored.all.size, 3);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+";
+        let script = format!(
+            "const pageFindSource = {};\n{fixture}",
+            serde_json::to_string(SCRIPT).unwrap()
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .expect("run the page-find JavaScript fixture");
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

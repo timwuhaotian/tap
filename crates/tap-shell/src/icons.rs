@@ -11,7 +11,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr,
     time::Duration,
 };
@@ -134,25 +134,38 @@ fn cached_image(
     Some(image)
 }
 
-/// A hard reload asks for the page again, with nothing cached: what Tap kept for the
-/// tab's icon goes with it — the PNG, its index record, and what this run already
-/// fetched — so the finished load is probed and fetched anew, like the page is.
+/// A hard reload asks for the page again, with nothing cached: its index record and
+/// what this run fetched go, so the finished load is probed and fetched anew. An icon
+/// another page still wears stays in memory and on disk until a successful fetch
+/// replaces it; a failed refresh must not take the neighbour's icon with it.
 pub fn evict(web: &WKWebView) {
     let Some(page) = web::url_of(web).and_then(|u| Url::parse(&u)) else {
         return;
     };
-    let Some(name) = with_index(|index| index.exact(&page, false)) else {
+    let folder = folder();
+    let Some(data) = evict_page(&page, &folder) else {
         return;
     };
-    IMAGES.with_borrow_mut(|images| images.remove(&name));
+    store::save(folder.join("pages.json"), data);
+}
+
+fn evict_page(page: &Url, folder: &Path) -> Option<Vec<u8>> {
+    let (name, shared) = with_index(|index| {
+        let name = index.exact(page, false)?;
+        let shared = index.used_by_another_page(page, &name);
+        Some((name, shared))
+    })?;
     KEPT.with_borrow_mut(|kept| kept.remove(&name));
-    let _ = std::fs::remove_file(folder().join(format!("{name}.png")));
+    if !shared {
+        IMAGES.with_borrow_mut(|images| images.remove(&name));
+        let _ = std::fs::remove_file(folder.join(format!("{name}.png")));
+    }
     let data = with_index(|index| {
-        index.forget(&page);
+        index.forget(page);
         index.encode()
     });
-    store::save(folder().join("pages.json"), data);
     BY_ADDRESS.with_borrow_mut(HashMap::clear);
+    Some(data)
 }
 
 /// A page finished loading in the tab: it is asked what it declares, and the best icon
@@ -400,5 +413,38 @@ mod tests {
         assert!(cached_image(name, || Some(image_with_alpha(255))).is_some());
         assert!(cached_image(name, || None).is_some());
         IMAGES.with_borrow_mut(|images| images.remove(name));
+    }
+
+    #[test]
+    fn a_shared_icon_survives_an_offline_hard_refresh_of_one_page() {
+        let first = Url::parse("https://example.com/first").unwrap();
+        let second = Url::parse("https://example.com/second").unwrap();
+        let name = "test-shared-offline-refresh";
+        let mut index = Index::default();
+        index.record(&first, name, false, 1.0);
+        index.record(&second, name, false, 2.0);
+        INDEX.with_borrow_mut(|slot| *slot = Some(index));
+        IMAGES.with_borrow_mut(|images| images.insert(name.into(), image_with_alpha(255)));
+        KEPT.with_borrow_mut(|kept| kept.insert(name.into()));
+        let folder = std::env::temp_dir().join(format!("tap-icons-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!("{name}.png"));
+        std::fs::write(&path, b"old icon").unwrap();
+        assert!(image_for(first.as_str()).is_some());
+        assert!(image_for(second.as_str()).is_some());
+
+        evict_page(&first, &folder).expect("the refreshed page had an icon");
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"old icon");
+        assert!(IMAGES.with_borrow(|images| images.contains_key(name)));
+        assert!(BY_ADDRESS.with_borrow(HashMap::is_empty));
+        assert_eq!(with_index(|index| index.exact(&first, false)), None);
+        assert_eq!(
+            with_index(|index| index.exact(&second, false)).as_deref(),
+            Some(name)
+        );
+        assert!(!KEPT.with_borrow(|kept| kept.contains(name)));
+        assert!(image_for(second.as_str()).is_some());
+        std::fs::remove_file(path).unwrap();
     }
 }

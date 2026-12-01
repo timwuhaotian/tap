@@ -16,8 +16,8 @@ if (!state) {
     state = {
         generation: -1, query: null, matchCase: false, wholeWords: false,
         index: -1, matches: [], complete: true, cursor: null, expression: null,
-        runs: null, current: null, savedSelections: [], painted: [], highlights: new WeakMap(),
-        observers: [], documents: [], controls: [], dirty: true
+        runs: null, current: null, savedSelections: [], painted: [], paintedMatches: 0,
+        highlights: new WeakMap(), observers: [], documents: [], controls: [], dirty: true
     };
     Object.defineProperty(globalThis, key, { value: state, configurable: true });
 }
@@ -471,14 +471,20 @@ function mark(match) {
 // so every match is painted too: yellow, the current one orange. Matches
 // in fields and shadow trees keep only their selection.
 // Each window gets its two highlights once; after that they are only
-// cleared and added to. A highlight repaints the ranges it gains or
-// loses, whereas one set into or deleted from `CSS.highlights` could
-// stay on screen, or stay off it, until something else was drawn.
+// cleared and added to. Moving through an unchanged result touches only
+// the current highlight and any ranges just collected. A highlight repaints
+// the ranges it gains or loses, whereas one set into or deleted from
+// `CSS.highlights` could stay on screen, or stay off it, until something
+// else was drawn.
+// The ranges already in a highlight stay there through Next and Previous:
+// only the window's sheet and names are checked again, since a page may
+// replace them between two steps, which would leave the ranges unpainted.
 function unpaint() {
     for (const highlights of state.painted) {
         try { highlights.all.clear(); highlights.current.clear(); } catch (_) {}
     }
     state.painted = [];
+    state.paintedMatches = 0;
 }
 
 function highlightsIn(win) {
@@ -492,7 +498,7 @@ function highlightsIn(win) {
         );
         const current = new win.Highlight();
         current.priority = 1;
-        highlights = { sheet, all: new win.Highlight(), current };
+        highlights = { win, sheet, all: new win.Highlight(), current };
         state.highlights.set(win, highlights);
     }
     // A page may set its own sheets, or these names, again at any time.
@@ -508,26 +514,39 @@ function highlightsIn(win) {
     return highlights;
 }
 
-function paint() {
-    unpaint();
+function paint(allMatches) {
+    if (allMatches) unpaint();
+    else {
+        for (const highlights of state.painted) {
+            try {
+                highlights.current.clear();
+                highlightsIn(highlights.win);
+            } catch (_) {}
+        }
+    }
     // WebKit before macOS 14.2 has no highlights: the selection is all.
     if (typeof Highlight !== "function") return;
     const painted = new Map();
-    for (const match of state.matches) {
+    for (let i = state.paintedMatches; i < state.matches.length; i++) {
+        const match = state.matches[i];
         if (match.kind !== "range") continue;
         try {
             let highlights = painted.get(match.win);
             if (!highlights) {
                 highlights = highlightsIn(match.win);
                 painted.set(match.win, highlights);
-                state.painted.push(highlights);
+                if (!state.painted.includes(highlights)) state.painted.push(highlights);
             }
             highlights.all.add(match.range);
         } catch (_) {}
     }
+    state.paintedMatches = state.matches.length;
     const current = state.matches[state.index];
     if (current?.kind === "range") {
-        try { painted.get(current.win)?.current.add(current.range); } catch (_) {}
+        try {
+            const highlights = painted.get(current.win) || state.highlights.get(current.win);
+            highlights?.current.add(current.range);
+        } catch (_) {}
     }
 }
 
@@ -658,5 +677,5 @@ if (target < 0 && !state.complete) collect(Infinity);
 const total = state.matches.length;
 state.index = ((target % total) + total) % total;
 mark(state.matches[state.index]);
-paint();
+paint(changed || rebuilt);
 return answer("ok", total, state.index + 1, !state.complete || !!state.cut);

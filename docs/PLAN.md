@@ -2347,6 +2347,48 @@ Not taken, with the measurement that would change the answer:
 - **Background tabs load at 0×0** (`inspect.rs`): one bench `eval innerWidth`
   before first selection decides whether a stage-sized frame is owed.
 
+### The browsing and rendering audit (2026-11-30)
+
+The page lifecycle, WebKit delegates and injected scripts, AppKit drawing and
+animation, core dirty/save paths, and asynchronous browsing components were audited
+at the user's request. Twenty-nine confirmed defects and hot paths were fixed; the
+full-diff self-review then found fifteen regressions in the new code, also fixed
+before release. No performance numbers are claimed without Instruments.
+
+1. **Safety and page ownership.** Unsaved-input checks cover every available frame
+   and fail closed; a background floating-video return leaves only the selected page
+   on stage; native popup closes release their views and windows.
+2. **Navigation and settings.** Hard reload waits for cache removal and owns a
+   navigation generation; related views take current creation-time preferences;
+   ⌘-click handles frames and `_blank`; background notifications use a sheet. Dusk
+   and autoscroll can be turned off and on again in the same document.
+3. **Shield.** Paused hosts live in the shared rule list rather than being removed
+   and re-added by whichever page committed last. Narrow YouTube subdomain
+   exceptions leave the rest of the domain blocked.
+4. **Frames and drawing.** A stalled load stops its display link, completion still
+   fades, the idle tab-row timer is gone, narrow rows reserve the active/editing
+   tab, interrupted glides keep their visible rect, and foot-only address-bar frames
+   do not read the model.
+5. **Page scripts.** Reader scoring aggregates each paragraph/link once and handles
+   deep DOM without recursion; find navigation repaints only current/new highlights
+   while restoring registrations removed by the page; form observation reacts to
+   relevant mutations and invalidates obsolete settling timers.
+6. **State and persistence.** Clean flushes skip the tab scan, session writes keep
+   one pending job per path and have bounded fallback when no writer answers,
+   history pruning preserves the newest visits under clock skew, and multi-tab
+   reorder and drag avoid quadratic membership checks.
+7. **Asynchronous callers.** Agent snapshots and sign-in reads carry document/frame
+   generations; sign-in commits rather than load-finish owns the document boundary,
+   Keychain reads run off the main thread, early download failures are reported,
+   and console messages render once per run-loop turn.
+8. **Icons.** A hard refresh refetches the current page's icon without deleting a
+   PNG still shared by another page.
+
+Checked by nightly fmt, clippy `-D warnings`, **389 workspace tests**, `xtask check`,
+JavaScriptCore/Node fixtures, and an isolated WebKit bench run: `test-agent` (18
+checks), `test-reload` and `test-fullscreen`, plus a hard reload with a paused
+YouTube subdomain. Real-site Instruments timing remains unmeasured.
+
 ## 11. Top technical risks
 
 Each spike's result is written next to its risk.

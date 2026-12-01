@@ -6,7 +6,11 @@
 //! the field there; a click on the badge says what the connection is and whose
 //! certificate the site showed. Settings › Show the address bar hides it.
 
-use std::{cell::RefCell, collections::HashMap, ffi::c_void};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ffi::c_void,
+};
 
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
@@ -93,6 +97,10 @@ fn capsule(width: f64) -> NSRect {
     )
 }
 
+fn visible_capsule(dirty: NSRect, capsule: NSRect) -> Option<NSRect> {
+    palette::overlaps(dirty, capsule).then_some(capsule)
+}
+
 fn badge_rect(capsule: NSRect) -> NSRect {
     NSRect::new(
         NSPoint::new(capsule.origin.x + 4.0, capsule.origin.y + 2.0),
@@ -131,6 +139,46 @@ impl Shown {
             editing: browser.editing().is_some_and(|e| !e.launching),
         }
     }
+}
+
+/// The static looks a foot-only frame must preserve, already found by a full draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Still {
+    security: Security,
+    editing: bool,
+}
+
+impl From<&Shown> for Still {
+    fn from(shown: &Shown) -> Self {
+        Still {
+            security: shown.security,
+            editing: shown.editing,
+        }
+    }
+}
+
+enum Drawing {
+    Foot(Still),
+    Full(Shown),
+}
+
+/// A display-link frame redraws exactly the foot it dirtied, using what the last full
+/// draw established. Any other dirty rect reads the model and refreshes that state.
+fn draw_route(
+    dirty: NSRect,
+    capsule: NSRect,
+    still: Option<Still>,
+    read: impl FnOnce() -> Option<Shown>,
+) -> Option<Drawing> {
+    let foot = foot(capsule);
+    let foot_only = dirty.origin.x >= foot.origin.x
+        && dirty.origin.y >= foot.origin.y
+        && dirty.origin.x + dirty.size.width <= foot.origin.x + foot.size.width
+        && dirty.origin.y + dirty.size.height <= foot.origin.y + foot.size.height;
+    if foot_only && let Some(still) = still {
+        return Some(Drawing::Foot(still));
+    }
+    read().map(Drawing::Full)
 }
 
 /// The badge's symbol for a connection, and whether it warns.
@@ -265,6 +313,8 @@ pub fn describe() -> Value {
 #[derive(Default)]
 pub struct Ivars {
     line: RefCell<Loading>,
+    /// Security and editing from the last full draw; the address itself is not kept.
+    still: Cell<Option<Still>>,
     frames: Frames,
 }
 
@@ -414,21 +464,33 @@ impl AddressBar {
             NSPoint::new(0.0, bounds.size.height - 1.0),
             NSSize::new(bounds.size.width, 1.0),
         ));
-        let Some(shown) = rt::read(Shown::of) else {
+        let capsule = capsule(bounds.size.width);
+        let Some(drawing) = draw_route(dirty, capsule, self.ivars().still.get(), || {
+            rt::read(Shown::of)
+        }) else {
             return;
         };
-        let capsule = capsule(bounds.size.width);
-        let path = palette::pill_path(capsule);
-        if shown.editing {
-            palette::GROUND.resolve(dark).setFill();
-            path.fill();
-            NSColor::controlAccentColor().setStroke();
-            path.setLineWidth(1.5);
-            path.stroke();
-        } else {
-            palette::WASH.resolve(dark).setFill();
-            path.fill();
-            palette::stroke_hairline(&path, dark);
+        let still = match &drawing {
+            Drawing::Foot(still) => *still,
+            Drawing::Full(shown) => {
+                let still = Still::from(shown);
+                self.ivars().still.set(Some(still));
+                still
+            }
+        };
+        if visible_capsule(dirty, capsule).is_some() {
+            let path = palette::pill_path(capsule);
+            if still.editing {
+                palette::GROUND.resolve(dark).setFill();
+                path.fill();
+                NSColor::controlAccentColor().setStroke();
+                path.setLineWidth(1.5);
+                path.stroke();
+            } else {
+                palette::WASH.resolve(dark).setFill();
+                path.fill();
+                palette::stroke_hairline(&path, dark);
+            }
         }
         // The badge and the address stand above the capsule's foot, and the load
         // line's frames dirty only the foot: on those frames (one a frame, all
@@ -438,28 +500,30 @@ impl AddressBar {
         // dirty ground reaches it.
         let symbol_rect = badge_rect(capsule);
         if palette::overlaps(dirty, symbol_rect) {
-            let (symbol, warns) = badge(shown.security);
+            let (symbol, warns) = badge(still.security);
             if let Some(image) = badge_image(symbol, warns, dark) {
                 palette::draw_image(&image, symbol_rect);
             }
         }
-        if !shown.editing {
-            let text = text_rect(capsule);
-            if palette::overlaps(dirty, text) {
-                draw_address(&shown, text, dark);
+        if let Drawing::Full(shown) = &drawing {
+            if !shown.editing {
+                let text = text_rect(capsule);
+                if palette::overlaps(dirty, text) {
+                    draw_address(shown, text, dark);
+                }
+            }
+            // The line follows the model on every full draw; between draws its own
+            // frames move it, redrawing only the capsule's foot.
+            let wants =
+                self.ivars()
+                    .line
+                    .borrow_mut()
+                    .update(shown.tab, shown.loading, shown.progress);
+            if wants {
+                self.ivars().frames.run(self, sel!(barFrame:));
             }
         }
-        // The line follows the model on every draw; between draws its own frames
-        // move it, redrawing only the capsule's foot.
-        let wants = self
-            .ivars()
-            .line
-            .borrow_mut()
-            .update(shown.tab, shown.loading, shown.progress);
-        if wants {
-            self.ivars().frames.run(self, sel!(barFrame:));
-        }
-        if !shown.editing
+        if !still.editing
             && let Some((done, alpha)) = self.ivars().line.borrow().drawn()
         {
             load_line(capsule, done, alpha);
@@ -590,6 +654,93 @@ mod tests {
         assert_eq!(badge(Security::Secure), ("lock.fill", false));
         assert!(badge(Security::Mixed).1 && badge(Security::NotSecure).1);
         assert!(!badge(Security::ThisMac).1 && !badge(Security::File).1);
+    }
+
+    #[test]
+    fn a_foot_frame_keeps_the_last_visuals_without_reading_the_model() {
+        let capsule = capsule(640.0);
+        let still = Still {
+            security: Security::Mixed,
+            editing: false,
+        };
+        let calls = std::cell::Cell::new(0);
+        let route = draw_route(foot(capsule), capsule, Some(still), || {
+            calls.set(calls.get() + 1);
+            None
+        });
+        match route {
+            Some(Drawing::Foot(found)) => assert_eq!(found, still),
+            _ => panic!("a foot frame must stay on the foot-only path"),
+        }
+        assert_eq!(
+            calls.get(),
+            0,
+            "no Shown, URL clone or security calculation"
+        );
+        assert!(palette::overlaps(foot(capsule), badge_rect(capsule)));
+        assert!(!palette::overlaps(foot(capsule), text_rect(capsule)));
+
+        assert!(
+            draw_route(foot(capsule), capsule, None, || {
+                calls.set(calls.get() + 1);
+                None
+            })
+            .is_none()
+        );
+        assert_eq!(
+            calls.get(),
+            1,
+            "the first draw still establishes the visuals"
+        );
+    }
+
+    #[test]
+    fn a_full_draw_reads_the_model_and_refreshes_the_foot_visuals() {
+        let capsule = capsule(640.0);
+        let shown = Shown {
+            tab: Some(TabId(7)),
+            address: "https://example.com/a/page".to_owned(),
+            security: Security::Secure,
+            loading: true,
+            progress: 0.4,
+            editing: true,
+        };
+        let calls = std::cell::Cell::new(0);
+        let route = draw_route(
+            NSRect::new(NSPoint::ZERO, NSSize::new(640.0, palette::BAR)),
+            capsule,
+            Some(Still {
+                security: Security::NotSecure,
+                editing: false,
+            }),
+            || {
+                calls.set(calls.get() + 1);
+                Some(shown.clone())
+            },
+        );
+        match route {
+            Some(Drawing::Full(found)) => {
+                assert_eq!(found, shown);
+                assert_eq!(
+                    Still::from(&found),
+                    Still {
+                        security: Security::Secure,
+                        editing: true,
+                    }
+                );
+            }
+            _ => panic!("a full invalidation must read the complete model state"),
+        }
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn capsule_paint_is_submitted_only_where_it_can_be_visible() {
+        let capsule = capsule(640.0);
+        assert_eq!(visible_capsule(foot(capsule), capsule), Some(capsule));
+        let outside = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(4.0, 4.0));
+        assert!(!palette::overlaps(outside, capsule));
+        assert_eq!(visible_capsule(outside, capsule), None);
     }
 
     #[test]

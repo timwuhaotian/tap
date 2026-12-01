@@ -60,6 +60,45 @@ impl Entry {
 thread_local! {
     static ENTRIES: RefCell<HashMap<TabId, VecDeque<Entry>>> = RefCell::new(HashMap::new());
     static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+    static RENDER: RefCell<RenderBatch> = const { RefCell::new(RenderBatch::new()) };
+}
+
+/// One main-queue callback at a time; invalidating its ticket makes an already queued
+/// callback inert when the panel switches tabs or closes with its tab.
+struct RenderBatch {
+    next: u64,
+    pending: Option<u64>,
+}
+
+impl RenderBatch {
+    const fn new() -> Self {
+        Self {
+            next: 0,
+            pending: None,
+        }
+    }
+
+    fn schedule(&mut self) -> Option<u64> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.next = self.next.wrapping_add(1);
+        self.pending = Some(self.next);
+        self.pending
+    }
+
+    fn take(&mut self, ticket: u64) -> bool {
+        if self.pending != Some(ticket) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+
+    fn cancel(&mut self) {
+        self.next = self.next.wrapping_add(1);
+        self.pending = None;
+    }
 }
 
 struct Shown {
@@ -129,20 +168,67 @@ fn received(message: &WKScriptMessage) {
             detailed
         }
     };
-    ENTRIES.with_borrow_mut(|all| {
-        let entries = all.entry(tab).or_default();
-        entries.push_back(Entry {
+    record(
+        tab,
+        Entry {
             level,
             text: text("text"),
             place,
-        });
+        },
+    );
+    queue_render(tab);
+}
+
+fn record(tab: TabId, entry: Entry) {
+    ENTRIES.with_borrow_mut(|all| {
+        let entries = all.entry(tab).or_default();
+        entries.push_back(entry);
         while entries.len() > KEPT {
             entries.pop_front();
         }
     });
+}
+
+fn panel_open_for(shown: Option<TabId>, tab: TabId, visible: bool) -> bool {
+    visible && shown == Some(tab)
+}
+
+fn window_open(window: &NSWindow) -> bool {
+    // A minimized console still needs its text when restored; only a closed one is inert.
+    window.isVisible() || window.isMiniaturized()
+}
+
+/// Coalesce every message in this run-loop turn into one full render of at most `KEPT`
+/// lines. Visibility is checked both here and when the callback runs: closing the panel
+/// in between leaves the queued callback with nothing to draw.
+fn queue_render(tab: TabId) {
+    debug_assert!(MainThreadMarker::new().is_some());
+    let open = SHOWN.with_borrow(|shown| {
+        panel_open_for(
+            shown.as_ref().map(|shown| shown.tab),
+            tab,
+            shown
+                .as_ref()
+                .is_some_and(|shown| window_open(&shown.window)),
+        )
+    });
+    if !open {
+        return;
+    }
+    let ticket = RENDER.with_borrow_mut(RenderBatch::schedule);
+    if let Some(ticket) = ticket {
+        dispatch2::DispatchQueue::main().exec_async(move || flush_render(ticket));
+    }
+}
+
+fn flush_render(ticket: u64) {
+    debug_assert!(MainThreadMarker::new().is_some());
+    if !RENDER.with_borrow_mut(|batch| batch.take(ticket)) {
+        return;
+    }
     SHOWN.with_borrow(|shown| {
-        if shown.as_ref().is_some_and(|shown| shown.tab == tab) {
-            render(shown.as_ref());
+        if let Some(shown) = shown.as_ref().filter(|shown| window_open(&shown.window)) {
+            render(Some(shown));
         }
     });
 }
@@ -166,11 +252,7 @@ pub fn text(tab: TabId) -> String {
 /// A new document: the last page's lines go with it.
 pub fn clear(tab: TabId) {
     ENTRIES.with_borrow_mut(|all| all.remove(&tab));
-    SHOWN.with_borrow(|shown| {
-        if shown.as_ref().is_some_and(|shown| shown.tab == tab) {
-            render(shown.as_ref());
-        }
-    });
+    queue_render(tab);
 }
 
 /// The tab's page went: its lines go with it, and the panel if it showed them.
@@ -178,6 +260,7 @@ pub fn forget(tab: TabId) {
     ENTRIES.with_borrow_mut(|all| all.remove(&tab));
     let showing = SHOWN.with_borrow(|shown| shown.as_ref().is_some_and(|shown| shown.tab == tab));
     if showing {
+        RENDER.with_borrow_mut(RenderBatch::cancel);
         SHOWN.with_borrow_mut(|shown| {
             if let Some(shown) = shown.take() {
                 shown.window.orderOut(None);
@@ -191,6 +274,9 @@ pub fn show(tab: TabId) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    // This direct render is the new panel generation; an older queued render must not
+    // immediately redraw the newly selected tab a second time.
+    RENDER.with_borrow_mut(RenderBatch::cancel);
     let made = SHOWN.with_borrow(Option::is_some);
     if !made {
         let (window, view) = make(mtm);
@@ -212,6 +298,7 @@ pub fn show(tab: TabId) {
 }
 
 fn render(shown: Option<&Shown>) {
+    debug_assert!(MainThreadMarker::new().is_some());
     let Some(shown) = shown else { return };
     // A reader already at the tail follows the newest line; one scrolling back
     // through earlier lines keeps their place instead of being yanked down.
@@ -232,8 +319,11 @@ fn at_end(view: &NSTextView) -> bool {
     let Some(scroll) = view.enclosingScrollView() else {
         return true;
     };
-    let visible = scroll.documentVisibleRect();
-    visible.origin.y + visible.size.height >= view.bounds().size.height - 4.0
+    tail_visible(scroll.documentVisibleRect(), view.bounds().size.height)
+}
+
+fn tail_visible(visible: NSRect, document_height: f64) -> bool {
+    visible.origin.y + visible.size.height >= document_height - 4.0
 }
 
 fn make(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<NSTextView>) {
@@ -309,5 +399,69 @@ mod tests {
     #[test]
     fn an_empty_console_says_so() {
         assert_eq!(text(TabId(999_999)), "(no console entries for this tab)");
+    }
+
+    #[test]
+    fn recording_keeps_only_the_latest_two_hundred_in_order() {
+        let tab = TabId(999_001);
+        for n in 0..250 {
+            record(
+                tab,
+                Entry {
+                    level: "log".to_owned(),
+                    text: n.to_string(),
+                    place: String::new(),
+                },
+            );
+        }
+        let lines = text(tab);
+        assert_eq!(lines.lines().count(), KEPT);
+        assert!(lines.starts_with("[log] 50\n"));
+        assert!(lines.ends_with("[log] 249"));
+        ENTRIES.with_borrow_mut(|all| all.remove(&tab));
+    }
+
+    #[test]
+    fn a_run_loop_batch_schedules_and_renders_exactly_once() {
+        let mut batch = RenderBatch::new();
+        let first = batch.schedule().expect("first callback scheduled");
+        assert_eq!(batch.schedule(), None, "messages two and later coalesce");
+        assert_eq!(batch.schedule(), None);
+        assert!(!batch.take(first.wrapping_add(1)), "stale callback");
+        assert!(batch.take(first), "the one live callback renders");
+        assert!(!batch.take(first), "a callback cannot render twice");
+
+        let second = batch.schedule().expect("next turn can schedule");
+        assert_ne!(first, second);
+        assert!(batch.take(second));
+    }
+
+    #[test]
+    fn a_new_panel_generation_invalidates_an_older_callback() {
+        let mut batch = RenderBatch::new();
+        let old = batch.schedule().unwrap();
+        batch.cancel();
+        assert!(!batch.take(old));
+        let new = batch.schedule().unwrap();
+        assert_ne!(old, new);
+        assert!(batch.take(new));
+    }
+
+    #[test]
+    fn a_closed_or_other_tabs_panel_is_not_a_render_target() {
+        let tab = TabId(999_002);
+        assert!(panel_open_for(Some(tab), tab, true));
+        assert!(!panel_open_for(Some(tab), tab, false));
+        assert!(!panel_open_for(Some(TabId(999_003)), tab, true));
+        assert!(!panel_open_for(None, tab, true));
+    }
+
+    #[test]
+    fn only_a_reader_at_the_tail_follows_new_lines() {
+        let visible = |y, height| NSRect::new(NSPoint::new(0.0, y), NSSize::new(640.0, height));
+        assert!(tail_visible(visible(580.0, 420.0), 1_000.0));
+        assert!(tail_visible(visible(576.0, 420.0), 1_000.0));
+        assert!(!tail_visible(visible(100.0, 420.0), 1_000.0));
+        assert!(tail_visible(visible(0.0, 420.0), 420.0));
     }
 }

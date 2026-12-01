@@ -75,6 +75,15 @@ struct Going {
     shown: Option<Retained<NSProgress>>,
     /// The name it is going by, as WebKit says it.
     name: String,
+    /// Closed in the save panel: its later WebKit failure stays silent.
+    cancelled: bool,
+}
+
+/// A tracked download at its end, after its WebKit objects have been released.
+struct End {
+    name: String,
+    file: Option<PathBuf>,
+    cancelled: bool,
 }
 
 /// A file that came in: where it is, and when it did.
@@ -427,6 +436,7 @@ pub fn keep(mtm: MainThreadMarker, download: &WKDownload, tab: Option<TabId>) {
             from: tab,
             shown: None,
             name: name_of(download),
+            cancelled: false,
         });
     });
     // Something is coming in again: what lingered is said no more.
@@ -455,8 +465,9 @@ fn same(a: &WKDownload, b: &WKDownload) -> bool {
     ptr::eq(a, b)
 }
 
-/// The download is over, one way or the other: let it go, and answer where it went.
-fn release(download: &WKDownload) -> Option<PathBuf> {
+/// The download is over, one way or the other: let its WebKit objects go and keep
+/// enough of its state to distinguish a real failure from both kinds of cancellation.
+fn release(download: &WKDownload) -> Option<End> {
     let entry = GOING.with_borrow_mut(|going| {
         going
             .iter()
@@ -477,7 +488,43 @@ fn release(download: &WKDownload) -> Option<PathBuf> {
     if let Some(shown) = entry.shown {
         shown.unpublish();
     }
-    entry.file
+    Some(End {
+        name: entry.name,
+        file: entry.file,
+        cancelled: entry.cancelled,
+    })
+}
+
+/// Records a tracked, real failure, including one before a destination was chosen.
+/// Untracked means already ended (including the card's Cancel); `cancelled` is the save
+/// panel's own cancellation. Both stay silent, and a late callback cannot record twice.
+fn record_failure(end: Option<End>, reason: String) {
+    let Some(end) = end else { return };
+    if end.cancelled {
+        return;
+    }
+    let name = end
+        .file
+        .as_ref()
+        .and_then(|file| file.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or(end.name);
+    let path = end.file.unwrap_or_default();
+    let at = if path.as_os_str().is_empty() {
+        name.clone()
+    } else {
+        path.display().to_string()
+    };
+    eprintln!("A download failed ({at}): {reason}");
+    DONE.with_borrow_mut(|done| {
+        done.push(Done {
+            name: name.clone(),
+            path,
+            at: history::now(),
+            error: Some(reason.clone()),
+        });
+    });
+    linger(Door::Failed { name, reason });
 }
 
 define_class!(
@@ -532,7 +579,16 @@ define_class!(
         ) {
             let name = fetching::file_name(&suggested.to_string());
             let Some(file) = where_to_save(self.mtm(), &name) else {
-                // Cancelled in the panel: no file, so WebKit cancels the download.
+                // Cancelled in the panel: no file, so WebKit cancels the download. Keep
+                // this distinct from a real failure that arrives before this callback.
+                GOING.with_borrow_mut(|going| {
+                    if let Some(entry) = going
+                        .iter_mut()
+                        .find(|entry| same(&entry.download, download))
+                    {
+                        entry.cancelled = true;
+                    }
+                });
                 handler.call((ptr::null_mut(),));
                 return;
             };
@@ -568,7 +624,11 @@ define_class!(
 
         #[unsafe(method(downloadDidFinish:))]
         fn finished(&self, download: &WKDownload) {
-            let Some(file) = release(download) else {
+            let Some(end) = release(download) else {
+                return;
+            };
+            let Some(file) = end.file else {
+                measure();
                 return;
             };
             if !testing() {
@@ -605,12 +665,7 @@ define_class!(
 
         #[unsafe(method(download:didFailWithError:resumeData:))]
         fn failed(&self, download: &WKDownload, error: &NSError, _resume: Option<&NSData>) {
-            // Closed in the save panel: no file was ever named, so there is nothing
-            // to say, as Search's `destinationCancelled` has it.
-            let Some(file) = release(download) else {
-                measure();
-                return;
-            };
+            let end = release(download);
             let reason = {
                 let text = error.localizedDescription().to_string();
                 let clean = text.trim();
@@ -620,25 +675,7 @@ define_class!(
                     clean.to_owned()
                 }
             };
-            eprintln!("A download failed ({}): {}", file.display(), reason);
-            DONE.with_borrow_mut(|done| {
-                done.push(Done {
-                    name: file
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    path: file.clone(),
-                    at: history::now(),
-                    error: Some(reason.clone()),
-                });
-            });
-            linger(Door::Failed {
-                name: file
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                reason,
-            });
+            record_failure(end, reason);
             measure();
         }
     }
@@ -1462,6 +1499,70 @@ mod tests {
         assert_eq!(SAID.get(), (Some(0.5), 1));
         FRACTION.with_borrow_mut(|slot| *slot = None);
         SAID.set((None, 0));
+    }
+
+    fn ended(name: &str, file: Option<PathBuf>, cancelled: bool) -> End {
+        End {
+            name: name.to_owned(),
+            file,
+            cancelled,
+        }
+    }
+
+    #[test]
+    fn a_real_failure_before_a_destination_is_recorded_and_shown() {
+        record_failure(
+            Some(ended("early.bin", None, false)),
+            "connection lost".to_owned(),
+        );
+        let done = DONE.with_borrow(Clone::clone);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].name, "early.bin");
+        assert_eq!(done[0].path, PathBuf::new());
+        assert_eq!(done[0].error.as_deref(), Some("connection lost"));
+        assert_eq!(
+            door(),
+            Door::Failed {
+                name: "early.bin".to_owned(),
+                reason: "connection lost".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn untracked_user_cancelled_and_save_panel_cancelled_failures_stay_silent() {
+        record_failure(None, "untracked".to_owned());
+        record_failure(None, "user cancelled after release".to_owned());
+        record_failure(
+            Some(ended("cancelled.bin", None, true)),
+            "save panel cancelled".to_owned(),
+        );
+        assert!(DONE.with_borrow(Vec::is_empty));
+        assert_eq!(door(), Door::Idle);
+    }
+
+    #[test]
+    fn a_late_callback_cannot_record_an_already_ended_download_twice() {
+        record_failure(
+            Some(ended("first.bin", None, false)),
+            "first failure".to_owned(),
+        );
+        record_failure(
+            Some(ended("second.bin", None, false)),
+            "second failure".to_owned(),
+        );
+        record_failure(None, "late duplicate of first".to_owned());
+        let done = DONE.with_borrow(Clone::clone);
+        assert_eq!(done.len(), 2);
+        assert_eq!(done[0].name, "first.bin");
+        assert_eq!(done[1].name, "second.bin");
+        assert_eq!(
+            door(),
+            Door::Failed {
+                name: "second.bin".to_owned(),
+                reason: "second failure".to_owned(),
+            }
+        );
     }
 
     #[test]

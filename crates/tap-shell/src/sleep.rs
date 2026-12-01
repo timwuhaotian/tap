@@ -17,7 +17,7 @@
 //! awake, and Search's own "typed" check, which comes with its form script (M5); a
 //! smaller one stands in until then.
 
-use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::OnceLock};
 
 use block2::RcBlock;
 use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject};
@@ -26,7 +26,7 @@ use objc2_web_kit::{WKMediaCaptureState, WKWebView};
 use serde_json::Value;
 use tap_core::{browser::TabId, history};
 
-use crate::{dialogs, downloads, rt, web};
+use crate::{agent, dialogs, downloads, rt, web};
 
 thread_local! {
     /// What each sleeping tab needs to come back where it was.
@@ -154,6 +154,73 @@ const UNSAVED: &str = r#"(() => {
   return !!(active && active.isContentEditable && active.textContent.trim());
 })()"#;
 
+/// Only an explicit false is a clean answer. A query error, a dead cross-origin
+/// frame, null, or an unexpected value all protect the tab.
+fn confirmed_clean(value: Option<&Value>) -> bool {
+    matches!(value, Some(Value::Bool(false)))
+}
+
+struct UnsavedAnswers {
+    left: usize,
+    finished: bool,
+}
+
+impl UnsavedAnswers {
+    fn new(frames: usize) -> Self {
+        Self {
+            left: frames + 1,
+            finished: false,
+        }
+    }
+
+    /// `Some(true)` means protect now; `Some(false)` means every frame was clean.
+    fn land(&mut self, value: Option<&Value>) -> Option<bool> {
+        if self.finished {
+            return None;
+        }
+        if !confirmed_clean(value) {
+            self.finished = true;
+            return Some(true);
+        }
+        self.left -= 1;
+        if self.left == 0 {
+            self.finished = true;
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+/// Asks the main frame and every subframe that introduced itself — every one, with
+/// no snapshot's cap, so the last frame of a page with many is asked too. Frame
+/// handles let WebKit evaluate in cross-origin frames too; any failed answer is
+/// unknown, and a frame that can't be asked any more is let go of.
+fn unsaved(tab: TabId, page: &WKWebView, done: impl FnOnce(bool) + 'static) {
+    let frames = agent::all_frames(tab);
+    let answers = Rc::new(RefCell::new(UnsavedAnswers::new(frames.len())));
+    let done = Rc::new(RefCell::new(Some(Box::new(done) as Box<dyn FnOnce(bool)>)));
+    for frame in std::iter::once(None).chain(frames.iter().map(Some)) {
+        let answers = Rc::clone(&answers);
+        let done = Rc::clone(&done);
+        let asked = frame.cloned();
+        web::call_in_frame(page, frame.map(|f| &**f), UNSAVED, &[], move |value| {
+            if value.is_none()
+                && let Some(frame) = &asked
+            {
+                agent::frame_unavailable(tab, frame);
+            }
+            let answer = answers.borrow_mut().land(value.as_ref());
+            let Some(protect) = answer else { return };
+            // Take before calling: the answer may re-enter tab lifecycle code.
+            let done = done.borrow_mut().take();
+            if let Some(done) = done {
+                done(protect);
+            }
+        });
+    }
+}
+
 /// Puts a tab to sleep now if nothing keeps it awake, and says what happened: "asleep",
 /// or why it stays awake.
 pub fn try_sleep(tab: TabId, done: impl FnOnce(String) + 'static) {
@@ -167,11 +234,11 @@ pub fn try_sleep(tab: TabId, done: impl FnOnce(String) + 'static) {
         return done(reason.to_owned());
     }
     let done = RefCell::new(Some(done));
-    web::evaluate_in_world(&page, UNSAVED, move |value| {
+    unsaved(tab, &page, move |protect| {
         let Some(done) = done.borrow_mut().take() else {
             return;
         };
-        if value == Some(Value::Bool(true)) {
+        if protect {
             return done("holding something typed".to_owned());
         }
         // Looked at again: you may have gone back to the tab in the meantime.
@@ -205,8 +272,8 @@ pub fn try_retire(tab: TabId, since: f64) {
     if busy(tab, &page).is_some() {
         return;
     }
-    web::evaluate_in_world(&page, UNSAVED, move |value| {
-        if value == Some(Value::Bool(true)) {
+    unsaved(tab, &page, move |protect| {
+        if protect {
             return;
         }
         // Looked at again: you may have gone back to the tab in the meantime.
@@ -220,4 +287,53 @@ pub fn try_retire(tab: TabId, since: f64) {
 /// What a sleeping tab needs to come back where it was, taken as it wakes.
 pub fn take_memory(tab: TabId) -> Option<Retained<AnyObject>> {
     MEMORY.with_borrow_mut(|memory| memory.remove(&tab))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::{UnsavedAnswers, confirmed_clean};
+
+    #[test]
+    fn unsaved_is_clean_only_on_an_explicit_false() {
+        assert!(confirmed_clean(Some(&Value::Bool(false))));
+        for unknown in [
+            None,
+            Some(Value::Null),
+            Some(Value::Bool(true)),
+            Some(Value::String("false".to_owned())),
+        ] {
+            assert!(!confirmed_clean(unknown.as_ref()));
+        }
+    }
+
+    #[test]
+    fn every_frame_must_answer_clean_before_sleeping() {
+        let mut answers = UnsavedAnswers::new(2);
+        assert_eq!(answers.land(Some(&Value::Bool(false))), None);
+        assert_eq!(answers.land(Some(&Value::Bool(false))), None);
+        assert_eq!(answers.land(Some(&Value::Bool(false))), Some(false));
+        assert_eq!(answers.land(Some(&Value::Bool(true))), None);
+    }
+
+    #[test]
+    fn the_last_of_thirty_three_frames_keeps_the_tab_awake() {
+        let mut answers = UnsavedAnswers::new(33);
+        // The first 32 answer clean: a snapshot's capped list would have asked only these.
+        for _ in 0..32 {
+            assert_eq!(answers.land(Some(&Value::Bool(false))), None);
+        }
+        // The 33rd holds something typed.
+        assert_eq!(answers.land(Some(&Value::Bool(true))), Some(true));
+        assert_eq!(answers.land(Some(&Value::Bool(false))), None);
+    }
+
+    #[test]
+    fn one_failed_frame_protects_immediately_and_only_once() {
+        let mut answers = UnsavedAnswers::new(2);
+        assert_eq!(answers.land(Some(&Value::Bool(false))), None);
+        assert_eq!(answers.land(None), Some(true));
+        assert_eq!(answers.land(Some(&Value::Bool(false))), None);
+    }
 }

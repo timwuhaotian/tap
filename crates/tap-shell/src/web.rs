@@ -6,16 +6,19 @@ use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr, time::Instant};
 
 use block2::{DynBlock, RcBlock};
 use objc2::{
-    MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject},
 };
-use objc2_app_kit::{NSEventModifierFlags, NSWindow, NSWindowStyleMask, NSWorkspace};
+use objc2_app_kit::{
+    NSEventModifierFlags, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+};
 use objc2_foundation::{
     NSArray, NSBundle, NSDate, NSDictionary, NSError, NSHTTPURLResponse, NSInteger,
-    NSKeyValueChangeKey, NSKeyValueObservingOptions, NSObjectNSKeyValueObserverRegistration,
-    NSPoint, NSRect, NSSet, NSSize, NSString, NSURL, NSURLAuthenticationChallenge, NSURLCredential,
-    NSURLRequest, NSURLRequestCachePolicy, NSURLSessionAuthChallengeDisposition,
+    NSKeyValueChangeKey, NSKeyValueObservingOptions, NSNotification,
+    NSObjectNSKeyValueObserverRegistration, NSPoint, NSRect, NSSet, NSSize, NSString, NSURL,
+    NSURLAuthenticationChallenge, NSURLCredential, NSURLRequest, NSURLRequestCachePolicy,
+    NSURLSessionAuthChallengeDisposition,
 };
 #[allow(deprecated)]
 use objc2_web_kit::WKProcessPool;
@@ -76,6 +79,63 @@ thread_local! {
     static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
     static SYNCED: RefCell<Option<Synced>> = const { RefCell::new(None) };
     static PAGES: std::cell::Cell<Pages> = const { std::cell::Cell::new(Pages::DEFAULT) };
+    static NAVIGATIONS: RefCell<HashMap<TabId, Navigation>> = RefCell::new(HashMap::new());
+}
+
+/// The latest navigation started in a tab, and the view that started it. Cache
+/// clearing finishes later; only the request still owning both may reload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Navigation {
+    identity: usize,
+    generation: u64,
+}
+
+fn note_navigation_at(tab: TabId, identity: usize) -> Navigation {
+    NAVIGATIONS.with_borrow_mut(|all| {
+        let next = all
+            .get(&tab)
+            .map_or(1, |last| last.generation.wrapping_add(1));
+        let navigation = Navigation {
+            identity,
+            generation: next,
+        };
+        all.insert(tab, navigation);
+        navigation
+    })
+}
+
+fn navigation_current_at(tab: TabId, navigation: Navigation) -> bool {
+    NAVIGATIONS.with_borrow(|all| all.get(&tab) == Some(&navigation))
+}
+
+fn note_navigation(web: &WKWebView) {
+    if let Some(tab) = tab_of(web) {
+        note_navigation_at(tab, std::ptr::from_ref(web) as usize);
+    }
+}
+
+fn navigation_current(tab: TabId, web: &WKWebView, generation: u64) -> bool {
+    let same_page = existing(tab).is_some_and(|current| ptr::eq(Retained::as_ptr(&current), web));
+    same_page
+        && navigation_current_at(
+            tab,
+            Navigation {
+                identity: std::ptr::from_ref(web) as usize,
+                generation,
+            },
+        )
+}
+
+/// The page's process went: a hard reload waiting on its cache clear may not reload
+/// a page that isn't there, whatever the model decides next (made again once, or
+/// left for Try again) — that decision owns the tab from here, and its reload is a
+/// plain one that needs no clear.
+fn navigation_lapsed(tab: TabId) {
+    NAVIGATIONS.with_borrow_mut(|all| {
+        if let Some(last) = all.get_mut(&tab) {
+            last.generation = last.generation.wrapping_add(1);
+        }
+    });
 }
 
 /// What Settings says every page does (Search's `Web.configuration` and `Privacy.swift`):
@@ -153,11 +213,11 @@ pub fn apply_prefs(kept: &crate::prefs::Kept) {
             take_prefs(web, pages);
             sync_scripts(mtm, web, dusk, shield_on, &paused, autoscroll);
             shield::tune(&controller_of(web), host_of(web).as_deref());
-            if !dusk {
-                // A page already darkened by the script lets go at once; pages
-                // opened from now on simply never get the script.
-                evaluate(web, "window.__tapDusk && window.__tapDusk.off()");
-            }
+            // Dusk reaches a page already up at once, either way: on, the page takes
+            // the look (one darkened before and let go comes back whole); off, a page
+            // already darkened by the script lets go. Pages opened from now on get
+            // the script, or never do, at their document's start.
+            evaluate(web, if dusk { DUSK_SCRIPT } else { DUSK_OFF });
             // Autoscroll reaches a page already up at once, and leaves it the
             // same way; its script in the next document follows the switch.
             evaluate(
@@ -651,7 +711,12 @@ fn sync_scripts(
                 true,
                 false,
             ));
-            controller.addUserScript(&user_script(mtm, shield::YOUTUBE_SKIPPER, true, true));
+            controller.addUserScript(&user_script(
+                mtm,
+                &shield::youtube_skipper_script(&paused),
+                true,
+                true,
+            ));
         }
         if dusk {
             controller.addUserScript(&user_script(mtm, DUSK_SCRIPT, false, false));
@@ -735,9 +800,15 @@ fn evaluate(web: &WKWebView, source: &str) {
 /// dark, is left exactly as its site made it. The measuring reads only the
 /// grounds the page paints its root and body with; deeper sampling is Search's
 /// full engine, not this.
+///
+/// Off (`off`) lets go of the style and of every listener; on again in the same
+/// document (`on`, which the script's own first line is for) brings both back,
+/// once, however many times the switch moves.
 const DUSK_SCRIPT: &str = r"(function () {
-  if (window.__tapDusk) { window.__tapDusk.refresh(); return; }
+  if (window.__tapDusk) { window.__tapDusk.on(); return; }
   var style = null;
+  var enabled = true;
+  var listening = false;
   var scheme = matchMedia('(prefers-color-scheme: dark)');
   function luminance(colour) {
     var m = /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/.exec(colour || '');
@@ -753,8 +824,9 @@ const DUSK_SCRIPT: &str = r"(function () {
     return body === null ? true : body > 0.35;
   }
   function apply() {
-    if (!scheme.matches || !document.body) { off(); return; }
-    if (!light()) { off(); return; }
+    if (!enabled) return;
+    if (!scheme.matches || !document.body) { clear(); return; }
+    if (!light()) { clear(); return; }
     if (style) return;
     style = document.createElement('style');
     style.textContent = '@media screen {'
@@ -764,13 +836,35 @@ const DUSK_SCRIPT: &str = r"(function () {
       + '}';
     (document.head || document.documentElement).appendChild(style);
   }
-  function off() { if (style) { style.remove(); style = null; } }
-  window.__tapDusk = { refresh: apply, off: off };
-  document.addEventListener('DOMContentLoaded', apply);
-  addEventListener('load', apply);
-  if (scheme.addEventListener) scheme.addEventListener('change', apply);
+  function clear() { if (style) { style.remove(); style = null; } }
+  function listen() {
+    if (listening) return;
+    listening = true;
+    document.addEventListener('DOMContentLoaded', apply);
+    addEventListener('load', apply);
+    if (scheme.addEventListener) scheme.addEventListener('change', apply);
+  }
+  function unlisten() {
+    if (!listening) return;
+    listening = false;
+    document.removeEventListener('DOMContentLoaded', apply);
+    removeEventListener('load', apply);
+    if (scheme.removeEventListener) scheme.removeEventListener('change', apply);
+  }
+  function off() { enabled = false; clear(); unlisten(); }
+  function on() {
+    enabled = true;
+    listen();
+    apply();
+  }
+  window.__tapDusk = { refresh: apply, off: off, on: on };
+  listen();
   apply();
 })();";
+
+/// What turning Dusk off says to a page already up: the script's own `off`, nothing
+/// said to a page that never had it.
+const DUSK_OFF: &str = "if (window.__tapDusk) window.__tapDusk.off();";
 
 /// Scroll with the middle button, as on Windows (Search's `AutoScroll.swift`,
 /// renamed to Tap's mark): a click of the wheel on a page (not on a link, which
@@ -780,9 +874,10 @@ const DUSK_SCRIPT: &str = r"(function () {
 /// Done in the page, which knows what is under the pointer and what scrolls.
 const AUTOSCROLL_SCRIPT: &str = r#"(() => {
   window.__tapAutoScrollOff = false;
-  if (window.__tapAutoScroll) return;
+  if (window.__tapAutoScrollEnable) { window.__tapAutoScrollEnable(); return; }
   window.__tapAutoScroll = true;
   let active = null;
+  let installed = false;
   let swallow = -1;
   const scroller = (el) => {
     for (; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
@@ -826,7 +921,7 @@ const AUTOSCROLL_SCRIPT: &str = r#"(() => {
     removeEventListener('mousemove', move, true);
     active = null;
   };
-  addEventListener('mousedown', (e) => {
+  const down = (e) => {
     swallow = -1;
     if (active) { e.preventDefault(); e.stopPropagation(); stop(); swallow = e.button; return; }
     if (e.button !== 1 || window.__tapAutoScrollOff) return;
@@ -840,25 +935,53 @@ const AUTOSCROLL_SCRIPT: &str = r#"(() => {
     document.documentElement.style.cursor = 'all-scroll';
     addEventListener('mousemove', move, true);
     active.frame = requestAnimationFrame(tick);
-  }, true);
-  addEventListener('mouseup', (e) => {
+  };
+  const up = (e) => {
     if (active && e.button === 1 && performance.now() - active.since > 250 &&
         (Math.abs(active.dx) > 12 || Math.abs(active.dy) > 12)) { stop(); swallow = 1; }
-  }, true);
+  };
   const eat = (e) => {
     if (e.button === swallow) { swallow = -1; e.preventDefault(); e.stopPropagation(); }
     else if (e.button === 1 && active) e.preventDefault();
   };
-  addEventListener('click', eat, true);
-  addEventListener('auxclick', eat, true);
-  addEventListener('keydown', (e) => { if (active && e.key === 'Escape') { e.preventDefault(); stop(); } }, true);
-  addEventListener('wheel', stop, { capture: true, passive: true });
-  addEventListener('blur', stop);
-  document.addEventListener('visibilitychange', stop);
+  const key = (e) => {
+    if (active && e.key === 'Escape') { e.preventDefault(); stop(); }
+  };
+  const listen = () => {
+    if (installed) return;
+    installed = true;
+    addEventListener('mousedown', down, true);
+    addEventListener('mouseup', up, true);
+    addEventListener('click', eat, true);
+    addEventListener('auxclick', eat, true);
+    addEventListener('keydown', key, true);
+    addEventListener('wheel', stop, { capture: true, passive: true });
+    addEventListener('blur', stop);
+    document.addEventListener('visibilitychange', stop);
+  };
+  window.__tapAutoScrollEnable = () => {
+    window.__tapAutoScrollOff = false;
+    listen();
+  };
+  window.__tapAutoScrollDisable = () => {
+    window.__tapAutoScrollOff = true;
+    stop();
+    if (!installed) return;
+    installed = false;
+    removeEventListener('mousedown', down, true);
+    removeEventListener('mouseup', up, true);
+    removeEventListener('click', eat, true);
+    removeEventListener('auxclick', eat, true);
+    removeEventListener('keydown', key, true);
+    removeEventListener('wheel', stop, true);
+    removeEventListener('blur', stop);
+    document.removeEventListener('visibilitychange', stop);
+  };
+  listen();
 })();"#;
 
 /// What turning autoscroll off says to a page already up (Search's `AutoScroll.off`).
-const AUTOSCROLL_OFF: &str = "window.__tapAutoScrollOff = true;";
+const AUTOSCROLL_OFF: &str = "if (window.__tapAutoScrollDisable) window.__tapAutoScrollDisable(); else window.__tapAutoScrollOff = true;";
 
 /// The tab's web view, if it has been made.
 pub fn existing(tab: TabId) -> Option<Retained<WKWebView>> {
@@ -1000,6 +1123,7 @@ pub(crate) fn tab_of(web: &WKWebView) -> Option<TabId> {
 }
 
 fn discard(mtm: MainThreadMarker, tab: TabId) {
+    NAVIGATIONS.with_borrow_mut(|all| all.remove(&tab));
     dialogs::drop_held(tab);
     agent::forget(tab);
     inspect::forget(tab);
@@ -1038,7 +1162,10 @@ pub fn perform(effect: Effect) {
             // its history comes back without the folder it may read.
             match sleep::take_memory(tab).filter(|_| !url.starts_with("file:")) {
                 // SAFETY: the state WebKit gave this tab's view as it slept.
-                Some(state) => unsafe { page.setInteractionState(Some(&state)) },
+                Some(state) => unsafe {
+                    note_navigation(&page);
+                    page.setInteractionState(Some(&state));
+                },
                 None => load(&page, &url),
             }
         }
@@ -1058,15 +1185,24 @@ pub fn perform(effect: Effect) {
         }
         Effect::Back(tab) => {
             // SAFETY: plain call on a live web view.
-            let _ = existing(tab).map(|web| unsafe { web.goBack() });
+            let _ = existing(tab).map(|web| unsafe {
+                note_navigation(&web);
+                web.goBack()
+            });
         }
         Effect::Forward(tab) => {
             // SAFETY: plain call on a live web view.
-            let _ = existing(tab).map(|web| unsafe { web.goForward() });
+            let _ = existing(tab).map(|web| unsafe {
+                note_navigation(&web);
+                web.goForward()
+            });
         }
         Effect::Stop(tab) => {
             // SAFETY: plain call on a live web view.
-            let _ = existing(tab).map(|web| unsafe { web.stopLoading() });
+            let _ = existing(tab).map(|web| unsafe {
+                note_navigation(&web);
+                web.stopLoading();
+            });
         }
         Effect::Discard(tab) => {
             sleep::take_memory(tab);
@@ -1090,6 +1226,7 @@ pub fn perform(effect: Effect) {
 }
 
 fn load(web: &WKWebView, address: &str) {
+    note_navigation(web);
     let Some(url) = NSURL::URLWithString(&NSString::from_str(address)) else {
         return;
     };
@@ -1110,6 +1247,7 @@ fn load(web: &WKWebView, address: &str) {
 /// The page asked for again, bypassing cached content: a file is read again with the
 /// folder it may read, anything else with the cache left out of the request.
 fn load_from_origin(web: &WKWebView, address: &str) {
+    note_navigation(web);
     let Some(target) = NSURL::URLWithString(&NSString::from_str(address)) else {
         return;
     };
@@ -1132,6 +1270,7 @@ fn load_from_origin(web: &WKWebView, address: &str) {
 /// is asked for afresh, as Search's `Tab.reload` does for a hollow view. A file is
 /// read again with the folder it may read (see `load`).
 fn again(web: &WKWebView, tab: TabId, from_origin: bool) {
+    let navigation = note_navigation_at(tab, std::ptr::from_ref(web) as usize);
     let address = rt::read(|browser| browser.tab(tab).map(|t| t.url().to_owned())).flatten();
     // SAFETY: plain property reads on a live web view.
     let held = unsafe {
@@ -1155,24 +1294,28 @@ fn again(web: &WKWebView, tab: TabId, from_origin: bool) {
         // too (drop_caches): the page, its files, its favicon, and what service
         // workers cached. The page is then asked for from its origin clean.
         icons::evict(web);
-        drop_caches();
+        let web = web.retain();
+        drop_caches(move || {
+            // Another navigation, reload, or a replacement view owns the tab now.
+            if !navigation_current(tab, &web, navigation.generation) {
+                return;
+            }
+            // SAFETY: the view is still this tab's live view, on the main thread.
+            unsafe { web.reloadFromOrigin() };
+        });
+        return;
     }
-    // SAFETY: plain calls on a live web view.
-    unsafe {
-        if from_origin {
-            web.reloadFromOrigin();
-        } else {
-            web.reload();
-        }
-    }
+    // SAFETY: a plain call on a live web view.
+    unsafe { web.reload() };
 }
 
 /// A hard reload's clear: every cache WebKit keeps — the disk and the memory cache
 /// (pages, files, favicons), the fetch cache service workers write to, and the
 /// old offline web application cache. Stored page data and cookies stay as they
 /// are: a hard reload clears caches, it does not sign anything out.
-fn drop_caches() {
+fn drop_caches(then: impl FnOnce() + 'static) {
     let Some(mtm) = MainThreadMarker::new() else {
+        then();
         return;
     };
     // SAFETY: WebKit's own type names, read as the constants they are.
@@ -1184,7 +1327,12 @@ fn drop_caches() {
             WKWebsiteDataTypeOfflineWebApplicationCache,
         ])
     };
-    let done = RcBlock::new(|| {});
+    let then = RefCell::new(Some(then));
+    let done = RcBlock::new(move || {
+        if let Some(then) = then.borrow_mut().take() {
+            then();
+        }
+    });
     // SAFETY: the data store Tap's pages use, every record since the beginning of time.
     unsafe {
         WKWebsiteDataStore::defaultDataStore(mtm)
@@ -1277,6 +1425,10 @@ enum Reads {
 
 fn process_ended(web: &WKWebView, end: PageEnd) {
     let Some(tab) = tab_of(web) else { return };
+    // Before the model is told: a hard reload waiting on its cache clear must not
+    // come back over whatever the model decides (made again once, when shown, or
+    // left for Try again).
+    navigation_lapsed(tab);
     // What the page asked is answered as dismissed: there is no page left to answer.
     dialogs::drop_held(tab);
     rt::dispatch(move |browser| {
@@ -1299,6 +1451,16 @@ define_class!(
     struct WebDelegate;
 
     unsafe impl NSObjectProtocol for WebDelegate {}
+
+    unsafe impl NSWindowDelegate for WebDelegate {
+        #[unsafe(method(windowWillClose:))]
+        fn popup_closing(&self, note: &NSNotification) {
+            let Some(window) = note.object().and_then(|o| o.downcast::<NSWindow>().ok()) else {
+                return;
+            };
+            popup_window_closed(&window);
+        }
+    }
 
     unsafe impl WKNavigationDelegate for WebDelegate {
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
@@ -1339,6 +1501,7 @@ define_class!(
             shield::tune(&controller_of(web), host_of(web).as_deref());
             if let Some(tab) = tab_of(web) {
                 console::clear(tab);
+                signin::committed(tab);
                 rt::dispatch(move |browser| browser.page_committed(tab));
             }
         }
@@ -1505,7 +1668,9 @@ fn create_tab(
     configuration: &WKWebViewConfiguration,
 ) -> Option<Retained<WKWebView>> {
     let opener = tab_of(web);
-    // WebKit's own configuration for this window, used once, as it asks.
+    // WebKit's own configuration for this window, used once, as it asks. Its copy
+    // predates the latest creation-only playback and privacy settings.
+    make_with(configuration, PAGES.get());
     let fresh = inspect::make(mtm, configuration);
     let id = rt::update(|browser| browser.adopt(opener, true))?;
     register(mtm, id, &fresh);
@@ -1529,6 +1694,7 @@ fn create_popup(
     configuration: &WKWebViewConfiguration,
     features: &WKWindowFeatures,
 ) -> Retained<WKWebView> {
+    make_with(configuration, PAGES.get());
     // SAFETY: WebKit's own configuration for this window, used once, as it asks.
     let fresh = unsafe {
         WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), NSRect::ZERO, configuration)
@@ -1569,6 +1735,10 @@ fn create_popup(
             false,
         )
     };
+    shared(mtm, |shared| {
+        // The shared delegate outlives every popup and retains no popup.
+        window.setDelegate(Some(ProtocolObject::from_ref(&*shared.delegate)));
+    });
     // SAFETY: a fresh window on the main thread, before it is shown.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setContentView(Some(&fresh));
@@ -1590,19 +1760,46 @@ pub fn key_popup() -> Option<Retained<WKWebView>> {
     })
 }
 
+fn take_popup<T>(popups: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> Option<T> {
+    let at = popups.iter().position(matches)?;
+    Some(popups.remove(at))
+}
+
+/// Removing first makes window.close and WebKit's subsequent delegate calls
+/// re-entrant: only the first path can own and tear down the popup.
+fn detach_popup(page: &WKWebView, window: &NSWindow) {
+    // SAFETY: plain calls on the popup's live view and window on the main thread.
+    unsafe {
+        page.setNavigationDelegate(None);
+        page.setUIDelegate(None);
+        window.setDelegate(None);
+        page.stopLoading();
+    }
+}
+
 /// A pop-up's page closed itself: its window goes with it.
 fn close_popup(web: &WKWebView) -> bool {
     let found = POPUPS.with_borrow_mut(|popups| {
-        let at = popups
-            .iter()
-            .position(|(page, _)| ptr::eq(Retained::as_ptr(page), web));
-        at.map(|at| popups.remove(at))
+        take_popup(popups, |(page, _)| ptr::eq(Retained::as_ptr(page), web))
     });
-    let Some((_page, window)) = found else {
+    let Some((page, window)) = found else {
         return false;
     };
+    detach_popup(&page, &window);
     window.close();
     true
+}
+
+/// The red close button (or ⌘W) closed the window rather than the page asking.
+fn popup_window_closed(window: &NSWindow) {
+    let found = POPUPS.with_borrow_mut(|popups| {
+        take_popup(popups, |(_, popup)| {
+            ptr::eq(Retained::as_ptr(popup), window)
+        })
+    });
+    if let Some((page, _)) = found {
+        detach_popup(&page, window);
+    }
 }
 
 /// `"scheme://host[:port]"`, the way an origin is kept for its answers (Search's
@@ -1627,9 +1824,8 @@ fn notification_decision(ask_on: bool, remembered: Option<bool>) -> Option<bool>
     remembered
 }
 
-/// The asking itself: a sheet over the page's window naming the site, kept under
-/// `capture.<origin>|notifications` as Search keeps it. A test run puts no window
-/// up and answers no, as every question in `dialogs` does there.
+/// The asking itself: a sheet over the page's window, or Tap's main window when
+/// the asking tab is in the background. It never starts an app-modal run loop.
 fn notify_permission(web: &WKWebView, origin: &WKSecurityOrigin, handler: &DynBlock<dyn Fn(Bool)>) {
     use objc2::Message as _;
     use tap_core::settings_index::{self as index, Prefs as _};
@@ -1686,12 +1882,16 @@ fn notify_permission(web: &WKWebView, origin: &WKSecurityOrigin, handler: &DynBl
         let block = RcBlock::new(move |answer: objc2_app_kit::NSModalResponse| {
             let Some(handler) = once.take() else { return };
             let allowed = answer == objc2_app_kit::NSAlertFirstButtonReturn;
-            crate::prefs::Kept::new().set(&key, allowed.into());
+            if answer != objc2_app_kit::NSModalResponseCancel {
+                crate::prefs::Kept::new().set(&key, allowed.into());
+            }
             handler.call((Bool::new(allowed),));
         });
-        match web.window() {
+        match web.window().or_else(window::main_window) {
             Some(window) => alert.beginSheetModalForWindow_completionHandler(&window, Some(&block)),
-            None => block.call((alert.runModal(),)),
+            // No sheet can be shown: refuse this request without remembering a
+            // choice the user never made.
+            None => block.call((objc2_app_kit::NSModalResponseCancel,)),
         }
     };
     question();
@@ -1700,55 +1900,117 @@ fn notify_permission(web: &WKWebView, origin: &WKSecurityOrigin, handler: &DynBl
 /// ⌘-click opens a link behind the page; a link to another app (mailto:, an app's own
 /// scheme) goes to that app.
 fn decide(web: &WKWebView, action: &WKNavigationAction) -> WKNavigationActionPolicy {
-    // A link that says it is a file to keep (`<a download>`): left to load, nothing
+    // SAFETY: plain property reads on the action WebKit hands us. A target-less
+    // action belongs to the new view WebKit creates, not to this view. A link that
+    // says it is a file to keep (`<a download>`) is a download: left to load, nothing
     // happens and nothing says why.
-    // SAFETY: a plain property read on the action WebKit hands us.
-    if unsafe { action.shouldPerformDownload() } {
-        return WKNavigationActionPolicy::Download;
-    }
+    let (main_frame, keeps_file) = unsafe {
+        (
+            action
+                .targetFrame()
+                .is_some_and(|frame| frame.isMainFrame()),
+            action.shouldPerformDownload(),
+        )
+    };
     // SAFETY: plain property reads on the action WebKit hands us.
-    let (request_url, kind, modifiers, main_frame) = unsafe {
+    let (request_url, kind, modifiers) = unsafe {
         (
             action.request().URL(),
             action.navigationType(),
             action.modifierFlags(),
-            action
-                .targetFrame()
-                .is_some_and(|frame| frame.isMainFrame()),
         )
     };
-    let Some(request_url) = request_url else {
-        return WKNavigationActionPolicy::Allow;
+    let verdict = match &request_url {
+        Some(request_url) => verdict(
+            keeps_file,
+            &request_url
+                .scheme()
+                .map(|s| s.to_string().to_lowercase())
+                .unwrap_or_default(),
+            command_link(kind, modifiers),
+        ),
+        None if keeps_file => Verdict::Download,
+        None => Verdict::Allow,
     };
-    let scheme = request_url
-        .scheme()
-        .map(|s| s.to_string().to_lowercase())
-        .unwrap_or_default();
-    if !matches!(
-        scheme.as_str(),
-        "http" | "https" | "file" | "about" | "data" | "blob" | ""
-    ) {
+    // Only a navigation this page takes moves it on. A download, a tab opened
+    // beside it or another app leaves the page where it is, and a hard reload
+    // waiting on its cache clear must still find it there.
+    if moves_page(main_frame, verdict) {
+        note_navigation(web);
+    }
+    if verdict == Verdict::Download {
+        return WKNavigationActionPolicy::Download;
+    }
+    if verdict == Verdict::Allow {
+        return WKNavigationActionPolicy::Allow;
+    }
+    // Another app or a new tab: the address is there, or the verdict would have
+    // been another.
+    let Some(request_url) = request_url else {
+        return WKNavigationActionPolicy::Cancel;
+    };
+    if verdict == Verdict::OtherApp {
         NSWorkspace::sharedWorkspace().openURL(&request_url);
         return WKNavigationActionPolicy::Cancel;
     }
-    if kind == WKNavigationType::LinkActivated
-        && modifiers.contains(NSEventModifierFlags::Command)
-        && main_frame
-    {
-        let opener = tab_of(web);
-        let address = request_url
-            .absoluteString()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let shift = modifiers.contains(NSEventModifierFlags::Shift);
-        rt::dispatch(move |browser| {
-            if let Some(url) = Url::parse(&address) {
-                browser.open(Some(&url), shift, opener);
-            }
-        });
-        return WKNavigationActionPolicy::Cancel;
+    let opener = tab_of(web);
+    let address = request_url
+        .absoluteString()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let foreground = command_link_foreground(modifiers);
+    rt::dispatch(move |browser| {
+        if let Some(url) = Url::parse(&address) {
+            browser.open(Some(&url), foreground, opener);
+        }
+    });
+    WKNavigationActionPolicy::Cancel
+}
+
+/// What a navigation action comes to, before WebKit's policy names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The page takes the navigation.
+    Allow,
+    /// A file to keep.
+    Download,
+    /// A link to another app: that app opens it.
+    OtherApp,
+    /// ⌘-click: a tab opens beside this page.
+    NewTab,
+}
+
+/// A link that says it is a file to keep is a download; an address WebKit can't
+/// show goes to its app; a ⌘-click opens a tab; the page takes the rest.
+fn verdict(keeps_file: bool, scheme: &str, command_link: bool) -> Verdict {
+    if keeps_file {
+        Verdict::Download
+    } else if !matches!(
+        scheme,
+        "http" | "https" | "file" | "about" | "data" | "blob" | ""
+    ) {
+        Verdict::OtherApp
+    } else if command_link {
+        Verdict::NewTab
+    } else {
+        Verdict::Allow
     }
-    WKNavigationActionPolicy::Allow
+}
+
+/// Whether the action moves this page to its address: only then does it own what
+/// the tab shows next.
+fn moves_page(main_frame: bool, verdict: Verdict) -> bool {
+    main_frame && verdict == Verdict::Allow
+}
+
+/// A command-click opens a tab whether its target is the main frame, an iframe,
+/// or a new window. Shift keeps the established foreground/background meaning.
+fn command_link(kind: WKNavigationType, modifiers: NSEventModifierFlags) -> bool {
+    kind == WKNavigationType::LinkActivated && modifiers.contains(NSEventModifierFlags::Command)
+}
+
+fn command_link_foreground(modifiers: NSEventModifierFlags) -> bool {
+    modifiers.contains(NSEventModifierFlags::Shift)
 }
 
 /// The main document's HTTP status, for Copy Tab Details and `tap info`.
@@ -2270,7 +2532,16 @@ impl Observer {
 
 #[cfg(test)]
 mod tests {
-    use super::{notification_decision, origin_string};
+    use objc2_app_kit::NSEventModifierFlags;
+    use objc2_web_kit::WKNavigationType;
+    use tap_core::browser::TabId;
+
+    use super::{
+        AUTOSCROLL_OFF, AUTOSCROLL_SCRIPT, DUSK_OFF, DUSK_SCRIPT, Navigation, Verdict,
+        command_link, command_link_foreground, moves_page, navigation_current_at,
+        navigation_lapsed, note_navigation_at, notification_decision, origin_string, take_popup,
+        verdict,
+    };
 
     #[test]
     fn origins_leave_standard_ports_off() {
@@ -2302,5 +2573,234 @@ mod tests {
         assert_eq!(notification_decision(true, Some(false)), Some(false));
         // Nothing kept: ask.
         assert_eq!(notification_decision(true, None), None);
+    }
+
+    #[test]
+    fn command_links_open_tabs_and_shift_chooses_the_front() {
+        assert!(command_link(
+            WKNavigationType::LinkActivated,
+            NSEventModifierFlags::Command
+        ));
+        assert!(!command_link(
+            WKNavigationType::LinkActivated,
+            NSEventModifierFlags::empty()
+        ));
+        assert!(!command_link(
+            WKNavigationType::Other,
+            NSEventModifierFlags::Command
+        ));
+        assert!(!command_link_foreground(NSEventModifierFlags::Command));
+        assert!(command_link_foreground(
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift
+        ));
+    }
+
+    #[test]
+    fn a_cache_completion_must_own_the_latest_navigation_and_view() {
+        let tab = TabId(41);
+        let first = note_navigation_at(tab, 100);
+        assert!(navigation_current_at(tab, first));
+        let second = note_navigation_at(tab, 100);
+        assert!(!navigation_current_at(tab, first));
+        assert!(navigation_current_at(tab, second));
+        assert!(!navigation_current_at(
+            tab,
+            Navigation {
+                identity: 101,
+                generation: second.generation,
+            }
+        ));
+    }
+
+    #[test]
+    fn only_a_navigation_the_main_frame_takes_owns_the_page() {
+        assert!(moves_page(true, Verdict::Allow));
+        for left_where_it_is in [Verdict::Download, Verdict::NewTab, Verdict::OtherApp] {
+            assert!(!moves_page(true, left_where_it_is));
+        }
+        // An iframe's navigation, or one for a window WebKit is yet to make.
+        assert!(!moves_page(false, Verdict::Allow));
+        assert_eq!(verdict(true, "https", false), Verdict::Download);
+        assert_eq!(verdict(false, "mailto", false), Verdict::OtherApp);
+        assert_eq!(verdict(false, "https", true), Verdict::NewTab);
+        assert_eq!(verdict(false, "https", false), Verdict::Allow);
+        assert_eq!(verdict(false, "", false), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_command_click_download_or_other_app_leaves_a_hard_reload_pending() {
+        let tab = TabId(43);
+        let reload = note_navigation_at(tab, 100);
+        for action in [
+            (true, Verdict::NewTab),
+            (true, Verdict::Download),
+            (true, Verdict::OtherApp),
+            (false, Verdict::Allow),
+        ] {
+            if moves_page(action.0, action.1) {
+                note_navigation_at(tab, 100);
+            }
+        }
+        assert!(
+            navigation_current_at(tab, reload),
+            "nothing that leaves the page where it is may cancel its reload"
+        );
+        if moves_page(true, Verdict::Allow) {
+            note_navigation_at(tab, 100);
+        }
+        assert!(
+            !navigation_current_at(tab, reload),
+            "a real navigation does"
+        );
+    }
+
+    #[test]
+    fn a_process_ending_lapses_a_hard_reload_waiting_on_its_cache_clear() {
+        let tab = TabId(44);
+        let reload = note_navigation_at(tab, 100);
+        assert!(navigation_current_at(tab, reload));
+        navigation_lapsed(tab);
+        assert!(
+            !navigation_current_at(tab, reload),
+            "the clear may finish, but may not reload a page whose process went"
+        );
+        // The model's own answer (made again once) starts a navigation of its own,
+        // and only that one is current.
+        let again = note_navigation_at(tab, 100);
+        assert!(navigation_current_at(tab, again));
+        assert!(!navigation_current_at(tab, reload));
+        // A tab with nothing pending is left alone: nothing is made for it.
+        navigation_lapsed(TabId(45));
+        assert_eq!(note_navigation_at(TabId(45), 100).generation, 1);
+    }
+
+    #[test]
+    fn popup_removal_is_one_shot_under_reentry() {
+        let mut popups = vec![(1, "first"), (2, "second")];
+        let taken = take_popup(&mut popups, |(id, _)| *id == 1);
+        assert_eq!(taken, Some((1, "first")));
+        assert_eq!(take_popup(&mut popups, |(id, _)| *id == 1), None);
+        assert_eq!(popups, vec![(2, "second")]);
+    }
+
+    #[test]
+    fn dusk_off_disarms_every_listener_and_on_brings_them_back_once() {
+        assert!(DUSK_SCRIPT.contains("if (window.__tapDusk) { window.__tapDusk.on(); return; }"));
+        assert!(DUSK_OFF.contains("window.__tapDusk.off()"));
+        assert!(DUSK_OFF.contains("if (window.__tapDusk)"));
+        // Every listener is added in one place and taken off in one place, each
+        // behind a flag, so off and on can't stack a second copy.
+        for once in [
+            "addEventListener('DOMContentLoaded', apply)",
+            "addEventListener('load', apply)",
+            "addEventListener('change', apply)",
+        ] {
+            let adds = DUSK_SCRIPT.matches(once).count();
+            let removes = DUSK_SCRIPT
+                .matches(&once.replacen("addEventListener", "removeEventListener", 1))
+                .count();
+            assert_eq!((adds, removes), (1, 1), "{once}");
+        }
+        assert!(DUSK_SCRIPT.contains("if (listening) return;"));
+        assert!(DUSK_SCRIPT.contains("if (!listening) return;"));
+        assert!(DUSK_SCRIPT.contains("function off() { enabled = false; clear(); unlisten(); }"));
+        assert!(
+            DUSK_SCRIPT
+                .contains("function on() {\n    enabled = true;\n    listen();\n    apply();\n  }")
+        );
+        assert!(DUSK_SCRIPT.contains("if (!enabled) return;"));
+    }
+
+    /// The script run against a small stand-in for a page, as `node` sees it: a dark
+    /// frame over a light page is turned over; off lets go of the style and of every
+    /// listener; on, in the same document, brings both back, and toggling ten times
+    /// leaves one of each.
+    #[test]
+    fn dusk_comes_back_whole_after_off_in_the_same_document() {
+        let script = format!(
+            "const duskSource = {};\n{}",
+            serde_json::to_string(DUSK_SCRIPT).unwrap(),
+            r"
+const assert = require('assert');
+let dark = true;
+const listeners = [];
+const listens = (target) => ({
+  addEventListener(type, fn) { listeners.push([target, type, fn]); },
+  removeEventListener(type, fn) {
+    const at = listeners.findIndex(([t, k, f]) => t === target && k === type && f === fn);
+    if (at < 0) throw new Error('removed a listener never added: ' + type);
+    listeners.splice(at, 1);
+  },
+});
+const head = { children: [], appendChild(node) { head.children.push(node); return node; } };
+const body = {};
+globalThis.document = Object.assign({
+  body, documentElement: {}, head,
+  createElement() { return { textContent: '', removed: false, remove() { this.removed = true; } }; },
+}, listens('document'));
+globalThis.addEventListener = listens('window').addEventListener;
+globalThis.removeEventListener = listens('window').removeEventListener;
+globalThis.getComputedStyle = () => ({ backgroundColor: 'rgb(255, 255, 255)' });
+globalThis.matchMedia = () => Object.assign({ get matches() { return dark; } }, listens('scheme'));
+globalThis.window = globalThis;
+const run = () => (0, eval)(duskSource);
+const styles = () => head.children.filter(s => !s.removed);
+const fire = (type) => listeners.filter(([, k]) => k === type).forEach(([, , fn]) => fn());
+run();
+assert.equal(styles().length, 1, 'a light page in a dark frame is turned over');
+assert.equal(listeners.length, 3, 'DOMContentLoaded, load and the scheme change');
+globalThis.window.__tapDusk.off();
+assert.equal(styles().length, 0, 'off lets go of the style');
+assert.equal(listeners.length, 0, 'and of every listener');
+// The scheme changes while off: nothing comes back on its own.
+dark = false; fire('change'); dark = true;
+assert.equal(styles().length, 0);
+run();
+assert.equal(styles().length, 1, 'on, in the same document, turns the page over again');
+assert.equal(listeners.length, 3, 'with its listeners back, once each');
+// Each listener is back at its post: the scheme changing, and a load.
+dark = false; fire('change');
+assert.equal(styles().length, 0, 'the scheme change reaches the page again');
+dark = true; fire('load');
+assert.equal(styles().length, 1, 'and so does a load');
+for (let i = 0; i < 10; i++) { globalThis.window.__tapDusk.off(); run(); }
+assert.equal(styles().length, 1);
+assert.equal(listeners.length, 3, 'ten toggles leave one of each');
+dark = false; fire('change');
+assert.equal(styles().length, 0, 'a frame that is not dark is left as its site made it');
+dark = true; fire('change');
+assert.equal(styles().length, 1);
+globalThis.window.__tapDusk.off(); globalThis.window.__tapDusk.off();
+assert.equal(listeners.length, 0, 'off twice removes nothing twice');
+console.log('dusk tests passed');
+"
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("run the dusk JavaScript fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("dusk tests passed"),
+            "stdout: {stdout}\nstderr: {stderr}"
+        );
+    }
+
+    #[test]
+    fn autoscroll_off_tears_down_the_active_session_and_listeners() {
+        assert!(AUTOSCROLL_OFF.contains("window.__tapAutoScrollDisable()"));
+        for teardown in [
+            "cancelAnimationFrame(active.frame)",
+            "active.badge.remove()",
+            "document.documentElement.style.cursor = active.cursor",
+            "removeEventListener('mousemove', move, true)",
+            "removeEventListener('mousedown', down, true)",
+            "removeEventListener('wheel', stop, true)",
+            "document.removeEventListener('visibilitychange', stop)",
+        ] {
+            assert!(AUTOSCROLL_SCRIPT.contains(teardown), "missing {teardown}");
+        }
     }
 }

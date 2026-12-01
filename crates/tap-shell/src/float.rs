@@ -446,23 +446,39 @@ pub fn land() {
     let Some(out) = OUT.with_borrow_mut(Option::take) else {
         return;
     };
+    let in_front = should_restore_to_stage(
+        out.origin,
+        rt::read(tap_core::browser::Browser::active).flatten(),
+    );
     if let Some(page) = web::existing(out.origin) {
         eval(&page, ISOLATE_OFF, |_| {});
-        // SAFETY: a plain call on a live web view (see move_page).
-        unsafe { page.setAllowsMagnification(true) };
-        page.removeFromSuperview();
-        if let Some((stage, frame, mask)) = &out.home {
-            page.setFrame(*frame);
-            page.setAutoresizingMask(*mask);
+        restore_page(&page, out.home.as_ref(), in_front);
+    }
+    out.panel.orderOut(None);
+    out.panel.close();
+}
+
+fn should_restore_to_stage(origin: TabId, active: Option<TabId>) -> bool {
+    active == Some(origin)
+}
+
+/// Restores the page's old geometry always, but its stage only when that tab is in
+/// front. A background page stays detached until `window::show_page` selects it.
+fn restore_page(page: &WKWebView, home: Option<&Home>, in_front: bool) {
+    // SAFETY: a plain call on a live web view (see move_page).
+    unsafe { page.setAllowsMagnification(true) };
+    page.removeFromSuperview();
+    if let Some((stage, frame, mask)) = home {
+        page.setFrame(*frame);
+        page.setAutoresizingMask(*mask);
+        if in_front {
             stage.addSubview_positioned_relativeTo(
-                &page,
+                page,
                 objc2_app_kit::NSWindowOrderingMode::Below,
                 None,
             );
         }
     }
-    out.panel.orderOut(None);
-    out.panel.close();
 }
 
 /// Back to the tab the video came from, in front.
@@ -833,5 +849,13 @@ mod tests {
     fn pip_script_says_whether_it_toggles() {
         assert!(pip_script(true).contains("var toggle = true;"));
         assert!(pip_script(false).contains("var toggle = false;"));
+    }
+
+    #[test]
+    fn only_the_active_origin_can_land_on_the_stage() {
+        let origin = TabId(1);
+        assert!(should_restore_to_stage(origin, Some(origin)));
+        assert!(!should_restore_to_stage(origin, Some(TabId(2))));
+        assert!(!should_restore_to_stage(origin, None));
     }
 }

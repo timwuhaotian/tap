@@ -427,6 +427,7 @@ struct LinkRun {
 
 /// One window's model.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // one independent change flag per persisted or flushed structure
 pub struct Browser {
     tabs: Vec<Tab>,
     active: Option<TabId>,
@@ -452,6 +453,10 @@ pub struct Browser {
     refusals: u32,
     effects: Vec<Effect>,
     dirty: BrowserFields,
+    /// A tab may have been changed since the last dirty flush; clean flushes skip the row.
+    tabs_dirty: bool,
+    #[cfg(test)]
+    dirty_scans: usize,
     session_changed: bool,
     /// Where you have been (Search's per-window `history`, the profile's).
     history: History,
@@ -495,6 +500,9 @@ impl Browser {
             refusals: 0,
             effects: Vec::new(),
             dirty: BrowserFields::all(),
+            tabs_dirty: true,
+            #[cfg(test)]
+            dirty_scans: 0,
             session_changed: false,
             history: History::default(),
             history_changed: false,
@@ -616,7 +624,9 @@ impl Browser {
         self.tabs.iter().find(|t| t.id == id)
     }
     fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
-        self.tabs.iter_mut().find(|t| t.id == id)
+        let index = self.index(id)?;
+        self.tabs_dirty = true;
+        self.tabs.get_mut(index)
     }
     fn index(&self, id: TabId) -> Option<usize> {
         self.tabs.iter().position(|t| t.id == id)
@@ -642,6 +652,15 @@ impl Browser {
     /// cleared.
     pub fn take_dirty(&mut self) -> (BrowserFields, Vec<(TabId, TabFields)>) {
         let window = std::mem::take(&mut self.dirty);
+        // A structural change can have added a tab whose fields all start dirty.
+        let scan = std::mem::take(&mut self.tabs_dirty) || window.contains(BrowserFields::TABS);
+        if !scan {
+            return (window, Vec::new());
+        }
+        #[cfg(test)]
+        {
+            self.dirty_scans += 1;
+        }
         let tabs = self
             .tabs
             .iter_mut()
@@ -803,11 +822,21 @@ impl Browser {
     /// `place` among the tabs of their block, the run counted as one. A run that isn't
     /// side by side in one block stays where it is.
     pub fn move_tabs(&mut self, run: &[TabId], place: usize) {
-        let Some(indices) = run
-            .iter()
-            .map(|id| self.index(*id))
-            .collect::<Option<Vec<_>>>()
-        else {
+        if run.is_empty() {
+            return;
+        }
+        let indices = if run.len() == 1 {
+            self.index(run[0]).map(|index| vec![index])
+        } else {
+            let places: HashMap<TabId, usize> = self
+                .tabs
+                .iter()
+                .enumerate()
+                .map(|(index, tab)| (tab.id, index))
+                .collect();
+            run.iter().map(|id| places.get(id).copied()).collect()
+        };
+        let Some(indices) = indices else {
             return;
         };
         let (Some(&from), Some(&last)) = (indices.first(), indices.last()) else {
@@ -3530,6 +3559,43 @@ mod tests {
     }
 
     #[test]
+    fn a_large_contiguous_selection_reorders_without_changing_run_semantics() {
+        let shape = session::Shape {
+            tabs: (0..80)
+                .map(|i| session::Entry {
+                    url: format!("https://tab{i}.example/"),
+                    ..session::Entry::default()
+                })
+                .collect(),
+            active: 0,
+            ..session::Shape::default()
+        };
+        let mut browser = Browser::restored(shape);
+        let ids: Vec<TabId> = browser.tabs().iter().map(|t| t.id).collect();
+        let run: Vec<TabId> = ids[20..60].to_vec();
+        browser.move_tabs(&run, 0);
+        let after: Vec<TabId> = browser.tabs().iter().map(|t| t.id).collect();
+        let expected: Vec<TabId> = ids[20..60]
+            .iter()
+            .chain(&ids[..20])
+            .chain(&ids[60..])
+            .copied()
+            .collect();
+        assert_eq!(after, expected);
+
+        browser.move_tabs(&[ids[20], ids[22], ids[21]], 10);
+        assert_eq!(
+            browser.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            after
+        );
+        browser.move_tabs(&[ids[20], TabId(u64::MAX)], 10);
+        assert_eq!(
+            browser.tabs().iter().map(|t| t.id).collect::<Vec<_>>(),
+            after
+        );
+    }
+
+    #[test]
     fn a_renamed_tab_wears_its_name_until_it_is_emptied() {
         let mut browser = with_pages(&["https://example.com"]);
         let id = browser.active().expect("a tab");
@@ -3537,6 +3603,24 @@ mod tests {
         assert_eq!(browser.tab(id).map(Tab::label).as_deref(), Some("Mine"));
         browser.rename_tab(id, "");
         assert_ne!(browser.tab(id).map(Tab::label).as_deref(), Some("Mine"));
+    }
+
+    #[test]
+    fn clean_dirty_flushes_do_not_rescan_the_tabs() {
+        let mut browser = Browser::new();
+        assert_eq!(browser.take_dirty().1.len(), 1);
+        assert_eq!(browser.dirty_scans, 1);
+        for _ in 0..3 {
+            assert_eq!(browser.take_dirty(), (BrowserFields::empty(), Vec::new()));
+        }
+        assert_eq!(browser.dirty_scans, 1, "a clean flush is constant time");
+
+        let id = browser.active().expect("a tab");
+        browser.page_title(id, "Changed");
+        assert_eq!(browser.take_dirty().1, [(id, TabFields::TITLE)]);
+        assert_eq!(browser.dirty_scans, 2, "a tab change scans once");
+        assert_eq!(browser.take_dirty().1, []);
+        assert_eq!(browser.dirty_scans, 2);
     }
 
     #[test]

@@ -394,8 +394,13 @@ impl Loading {
             self.creep = self.creep.max(reported);
             self.width.aim(goal, self.curve);
         } else if self.running {
-            // Done (or stopped): to the end, quickly, then away.
+            // Done (or stopped): to the end, quickly, then away. Already at the end (a
+            // report of 1.0 that settled while nothing asked for frames), it goes at
+            // once: this is the one call that can start the fade's frames.
             self.width.aim(1.0, (self.pace)(Curve::QUICK));
+            if self.width.value() >= 0.995 {
+                self.alpha.aim(0.0, (self.pace)(Curve::FADE));
+            }
         }
         self.running = loading;
         self.busy()
@@ -406,6 +411,9 @@ impl Loading {
         if self.running && self.curve != Curve::Instant {
             if self.creep < CREEP_CAP {
                 self.creep += (CREEP_CAP - self.creep) * (1.0 - (-dt / CREEP_PACE).exp());
+                if self.creep >= CREEP_CAP - 0.001 {
+                    self.creep = CREEP_CAP;
+                }
             }
             if self.creep > self.width.target() {
                 self.width.aim(self.creep, self.curve);
@@ -414,19 +422,22 @@ impl Loading {
         if !self.running && self.alpha.target() > 0.0 && self.width.value() >= 0.995 {
             self.alpha.aim(0.0, (self.pace)(Curve::FADE));
         }
-        let width = self.width.step(dt);
-        let alpha = self.alpha.step(dt);
-        // While a load runs the line creeps, so it wants frames; under Reduce Motion it
-        // only ever moves when WebKit says so.
-        (self.running && self.curve != Curve::Instant) || width || alpha
+        self.width.step(dt);
+        self.alpha.step(dt);
+        self.busy()
     }
 
-    /// Whether there is anything to move: a load running, or a line on its way out.
+    /// Whether the creep or either spring still has visible motion, or a finished
+    /// line is still showing and so has a fade to run. A stalled load at rest asks
+    /// for nothing until `update` receives a new state.
     #[must_use]
     pub fn busy(&self) -> bool {
-        (self.running && self.curve != Curve::Instant)
-            || (self.width.value() - self.width.target()).abs() > 0.001
-            || self.alpha.value() > 0.001
+        let creeping =
+            self.running && self.curve != Curve::Instant && self.creep < CREEP_CAP - 0.001;
+        creeping
+            || (!self.running && self.alpha.value() > 0.001)
+            || !self.width.spring.settled(0.001)
+            || !self.alpha.spring.settled(0.001)
     }
 
     /// The line to draw this frame: how far along, 0 to 1, and how strongly. `None`
@@ -797,6 +808,115 @@ mod tests {
         load(&mut line, 1.5);
         assert!(line.drawn().is_none(), "gone");
         assert!(!line.step(1.0 / 60.0), "and asks for no more frames");
+    }
+
+    #[test]
+    fn a_stalled_load_stops_asking_for_frames_and_new_progress_wakes_it() {
+        let mut line = line();
+        assert!(line.update(Some(TabId(1)), true, 0.66));
+        let mut frames = 0;
+        while line.step(1.0 / 60.0) {
+            frames += 1;
+            assert!(frames < 4_000, "a stalled load must stop asking for frames");
+        }
+        assert!(!line.busy());
+        assert!(!line.step(1.0 / 60.0), "and stays stopped");
+        assert!(
+            !line.update(Some(TabId(1)), true, 0.66),
+            "the same report while stable does not wake the display link"
+        );
+
+        assert!(
+            line.update(Some(TabId(1)), true, 0.98),
+            "a fresh WebKit progress report starts frames again"
+        );
+        assert!(line.step(1.0 / 60.0));
+        line.update(Some(TabId(1)), false, 1.0);
+        for _ in 0..180 {
+            line.step(1.0 / 60.0);
+        }
+        assert!(!line.busy());
+        assert!(
+            line.update(Some(TabId(1)), true, 0.2),
+            "a new load after the old one stopped starts frames too"
+        );
+    }
+
+    #[test]
+    fn a_load_reported_done_then_stopped_wakes_the_frames_and_fades_its_line_away() {
+        // Spring, light and instant: however the Mac takes a curve, the stop of a line
+        // already at the end leaves no full line behind.
+        for pace in [
+            (|curve: Curve| curve) as fn(Curve) -> Curve,
+            |_curve| Curve::LIGHT,
+            |_curve| Curve::Instant,
+        ] {
+            let mut line = Loading {
+                pace,
+                ..Loading::default()
+            };
+            // WebKit says 1.0 as the load comes: the line is at the end at once and,
+            // nothing moving, asks for no frames (the display link is paused).
+            assert!(!line.update(Some(TabId(1)), true, 1.0));
+            assert_eq!(line.drawn(), Some((1.0, 1.0)));
+            assert!(!line.busy());
+            // The load stops: this report alone must wake the fade.
+            let woke = line.update(Some(TabId(1)), false, 1.0);
+            let gone = fade_out(&mut line);
+            if pace(Curve::FADE) == Curve::Instant {
+                assert!(!woke, "no motion: nothing to wake");
+                assert_eq!(gone, 0, "gone in the draw that heard the stop");
+            } else {
+                assert!(woke, "the fade needs frames");
+                assert!(gone > 2, "faded over {gone} frames, not left standing");
+            }
+            assert!(line.drawn().is_none(), "no full line left");
+            assert!(!line.busy());
+            assert!(!line.step(1.0 / 60.0), "and asks for no more frames");
+            assert!(
+                !line.update(Some(TabId(1)), false, 1.0),
+                "the same report again wakes nothing"
+            );
+
+            // The same when the line ran to the end on its own and the frames stopped.
+            let mut line = Loading {
+                pace,
+                ..Loading::default()
+            };
+            line.update(Some(TabId(1)), true, 0.5);
+            line.update(Some(TabId(1)), true, 1.0);
+            let mut frames = 0;
+            while line.step(1.0 / 60.0) {
+                frames += 1;
+                assert!(frames < 4_000);
+            }
+            assert!(!line.busy(), "at the end, at rest");
+            let (width, _) = line.drawn().expect("a full line, still showing");
+            assert!(width > 0.99);
+            let woke = line.update(Some(TabId(1)), false, 1.0);
+            let gone = fade_out(&mut line);
+            assert_eq!(woke, pace(Curve::FADE) != Curve::Instant);
+            assert_eq!(gone > 2, pace(Curve::FADE) != Curve::Instant);
+            assert!(line.drawn().is_none(), "no full line left");
+        }
+    }
+
+    /// Steps the line until it stops asking for frames, checking the fade on the way:
+    /// the width stays at the end and the alpha only ever goes down. Answers how many
+    /// frames drew a line on its way out.
+    fn fade_out(line: &mut Loading) -> usize {
+        let mut frames = 0;
+        let mut last = 1.0;
+        while line.step(1.0 / 60.0) {
+            frames += 1;
+            assert!(frames < 240, "the fade ends");
+            if let Some((width, alpha)) = line.drawn() {
+                assert!(width > 0.99, "at the end while it fades: {width}");
+                assert!(alpha < last, "only ever out: {alpha} after {last}");
+                last = alpha;
+            }
+        }
+        frames
     }
 
     #[test]

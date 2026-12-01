@@ -202,10 +202,9 @@ fn sent(tab: TabId, web: &WKWebView, user: &str, password: &str) {
     });
 }
 
-/// A new document has come in: did a sign-in sent before it take? A new page may
-/// also fill itself in again.
+/// A new document has come in: did a sign-in sent before it take? Nothing of the page's
+/// own reads changes here: `signin::committed` was the document's boundary.
 pub fn page_finished(tab: TabId) {
-    signin::page_finished(tab);
     settle(tab, true);
 }
 
@@ -249,21 +248,27 @@ fn settle(tab: TabId, navigated: bool) {
         &web,
         "!!(window.__tapForms && window.__tapForms.hasPassword())",
         move |still| {
-            // The box is still there: a refused sign-in, or the second step of one.
-            // Kept a moment longer, in case the page is still on its way.
-            if still == Some(Value::Bool(true)) {
-                return;
-            }
-            let sent = HELD_BY_TAB.with_borrow_mut(|held| {
-                let entry = held.get_mut(&tab)?;
-                entry.named = None;
-                entry.sent.take()
-            });
-            if let Some(sent) = sent {
+            if let Some(sent) = judged(tab, stamp, still.as_ref()) {
                 signin::credentials(tab, sent.host, sent.user, sent.password, sent.clear);
             }
         },
     );
+}
+
+fn judged(tab: TabId, stamp: Instant, still: Option<&Value>) -> Option<Sent> {
+    // Only an explicit answer for the same submission judges it. An old answer, a box
+    // still present, or a failed evaluation leaves the newer or unresolved attempt held.
+    if still != Some(&Value::Bool(false)) {
+        return None;
+    }
+    HELD_BY_TAB.with_borrow_mut(|held| {
+        let entry = held.get_mut(&tab)?;
+        if entry.sent.as_ref().is_none_or(|sent| sent.at != stamp) {
+            return None;
+        }
+        entry.named = None;
+        entry.sent.take()
+    })
 }
 
 /// A tab gone: what it held goes with it.
@@ -326,4 +331,319 @@ pub fn autofill(
     web::call_in_world(web, body, &arguments, move |answer| {
         done(answer == Some(Value::Bool(true)));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use serde_json::Value;
+
+    use super::*;
+
+    fn hold(tab: TabId, user: &str) -> Instant {
+        let at = Instant::now();
+        HELD_BY_TAB.with_borrow_mut(|held| {
+            held.insert(
+                tab,
+                Held {
+                    sent: Some(Sent {
+                        host: "example.com".to_owned(),
+                        user: user.to_owned(),
+                        password: user.to_owned(),
+                        clear: false,
+                        at,
+                    }),
+                    named: Some(Named {
+                        site: "example.com".to_owned(),
+                        user: user.to_owned(),
+                        at,
+                    }),
+                },
+            );
+        });
+        at
+    }
+
+    fn current(tab: TabId) -> Option<String> {
+        HELD_BY_TAB.with_borrow(|held| {
+            held.get(&tab)
+                .and_then(|h| h.sent.as_ref())
+                .map(|s| s.user.clone())
+        })
+    }
+
+    #[test]
+    fn only_the_same_explicitly_absent_password_spends_a_submission() {
+        let tab = TabId(987_654);
+        let first = hold(tab, "first");
+        let second = hold(tab, "second");
+
+        for answer in [
+            Some(Value::Bool(false)),
+            Some(Value::Bool(true)),
+            None,
+            Some(Value::Null),
+        ] {
+            assert!(judged(tab, first, answer.as_ref()).is_none());
+            assert_eq!(current(tab).as_deref(), Some("second"));
+            assert!(
+                HELD_BY_TAB.with_borrow(|held| held.get(&tab).is_some_and(|h| h.named.is_some()))
+            );
+        }
+        for answer in [Some(Value::Bool(true)), None, Some(Value::Null)] {
+            assert!(judged(tab, second, answer.as_ref()).is_none());
+            assert_eq!(current(tab).as_deref(), Some("second"));
+            assert!(
+                HELD_BY_TAB.with_borrow(|held| held.get(&tab).is_some_and(|h| h.named.is_some()))
+            );
+        }
+
+        let sent = judged(tab, second, Some(&Value::Bool(false)));
+        assert_eq!(sent.map(|s| s.user).as_deref(), Some("second"));
+        assert_eq!(current(tab), None);
+        assert!(HELD_BY_TAB.with_borrow(|held| held.get(&tab).is_some_and(|h| h.named.is_none())));
+        assert!(judged(tab, second, Some(&Value::Bool(false))).is_none());
+    }
+
+    fn section(start: &str, end: &str) -> &'static str {
+        let Some(from) = SCRIPT.find(start) else {
+            panic!("missing script section start: {start}")
+        };
+        let to = match SCRIPT[from..].find(end) {
+            Some(at) => from + at,
+            None => panic!("missing script section end: {end}"),
+        };
+        &SCRIPT[from..to]
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one executable end-to-end fixture
+    fn mutations_only_look_for_relevant_password_changes() {
+        let mut source = String::from(
+            r#"
+var fullScans = 0, localChecks = 0, now = 0, nextTimer = 1;
+var timers = [], records = [], messages = [], observer = null;
+function assert(condition, message) { if (!condition) throw new Error(message); }
+function Element(tag, type) {
+  this.nodeType = 1;
+  this.tagName = tag.toUpperCase();
+  this.type = type || 'text';
+  this.children = [];
+  this.parentNode = null;
+}
+Element.prototype.getBoundingClientRect = function () { return { width: 10, height: 10 }; };
+Element.prototype.matches = function (selector) {
+  assert(selector === 'input[type="password"]', 'unexpected selector ' + selector);
+  return this.tagName === 'INPUT' && this.type.toLowerCase() === 'password';
+};
+Element.prototype.querySelector = function (selector) {
+  localChecks++;
+  function find(node) {
+    for (var i = 0; i < node.children.length; i++) {
+      var child = node.children[i];
+      if (child.matches(selector)) return child;
+      var found = find(child);
+      if (found) return found;
+    }
+    return null;
+  }
+  return find(this);
+};
+Element.prototype.contains = function (node) {
+  for (var at = node; at; at = at.parentNode) if (at === this) return true;
+  return false;
+};
+Element.prototype.appendChild = function (node) {
+  if (node.parentNode) node.parentNode.removeChild(node);
+  node.parentNode = this;
+  this.children.push(node);
+  records.push({ addedNodes: [node], removedNodes: [] });
+};
+Element.prototype.removeChild = function (node) {
+  var at = this.children.indexOf(node);
+  assert(at >= 0, 'removed a node from the wrong parent');
+  this.children.splice(at, 1);
+  node.parentNode = null;
+  records.push({ addedNodes: [], removedNodes: [node] });
+};
+var root = new Element('html'), body = new Element('body');
+var right = new Element('div'), noise = new Element('div');
+root.appendChild(body); body.appendChild(right); body.appendChild(noise);
+var document = {
+  documentElement: root,
+  readyState: 'complete',
+  querySelectorAll: function (selector) {
+    fullScans++;
+    var found = [];
+    function walk(node) {
+      if (node.matches(selector)) found.push(node);
+      for (var i = 0; i < node.children.length; i++) walk(node.children[i]);
+    }
+    walk(root);
+    return found;
+  }
+};
+var window = {
+  addEventListener: function () {},
+  webkit: { messageHandlers: { tapForms: { postMessage: function (message) { messages.push(message); } } } }
+};
+function setTimeout(fn, delay) {
+  var id = nextTimer++;
+  timers.push({ id: id, fn: fn, delay: delay, at: now + delay, cancelled: false });
+  return id;
+}
+function clearTimeout(id) {
+  for (var i = 0; i < timers.length; i++) if (timers[i].id === id) timers[i].cancelled = true;
+}
+function advance(ms) {
+  var target = now + ms;
+  while (true) {
+    var next = -1;
+    for (var i = 0; i < timers.length; i++) {
+      if (!timers[i].cancelled && timers[i].at <= target &&
+          (next < 0 || timers[i].at < timers[next].at)) next = i;
+    }
+    if (next < 0) break;
+    var timer = timers[next];
+    timers.splice(next, 1);
+    now = timer.at;
+    timer.fn();
+  }
+  now = target;
+}
+function MutationObserver(callback) { observer = this; this.callback = callback; }
+MutationObserver.prototype.observe = function () {};
+function flushMutations() { var batch = records; records = []; observer.callback(batch); }
+function pendingLooks() {
+  return timers.filter(function (timer) { return !timer.cancelled && timer.delay === 250; }).length;
+}
+function settled() { return messages.filter(function (message) { return message.kind === 'settled'; }).length; }
+function pendingSettles() {
+  return timers.filter(function (timer) { return !timer.cancelled && timer.delay === 400; }).length;
+}
+"#,
+        );
+        source.push_str(section(
+            "  // The first visible password box.",
+            "  // The password box, and the last box before it",
+        ));
+        source.push_str(section("  var told = false;", "  // Whether the caret"));
+        source.push_str(
+            r"
+// Ignore the load probes and the DOM assembled above.
+timers = []; records = []; messages = []; fullScans = 0; localChecks = 0; now = 0;
+
+// Continuous unrelated DOM work never schedules a full-page password query.
+for (var i = 0; i < 100; i++) {
+  noise.appendChild(new Element('span'));
+  flushMutations();
+}
+assert(fullScans === 0, 'unrelated mutations scanned the page');
+assert(pendingLooks() === 0, 'unrelated mutations scheduled a look');
+
+// A nested password insertion is found, coalesced for 250ms, and announced once.
+var wrapper = new Element('div'), inner = new Element('div');
+var password = new Element('input', 'password');
+inner.appendChild(password); wrapper.appendChild(inner); records = [];
+body.appendChild(wrapper); flushMutations();
+assert(fullScans === 0, 'insertion looked before its batch');
+assert(pendingLooks() === 1, 'password insertion did not schedule a look');
+var direct = new Element('input', 'password');
+noise.appendChild(direct); flushMutations();
+noise.removeChild(direct); flushMutations();
+assert(pendingLooks() === 1, 'relevant records were not coalesced');
+advance(249);
+assert(fullScans === 0, 'the 250ms batch ran early');
+advance(1);
+assert(fullScans === 1, 'password insertion was not found');
+assert(messages.filter(function (m) { return m.kind === 'form'; }).length === 1, 'form was not announced');
+
+// Unrelated work remains free even while a password is tracked.
+for (var j = 0; j < 100; j++) {
+  noise.appendChild(new Element('span'));
+  flushMutations();
+}
+assert(fullScans === 1, 'tracked password caused unrelated full-page scans');
+assert(pendingLooks() === 0, 'tracked password caused unrelated looks');
+
+// A move is one batch: its removal cannot announce a false successful sign-in.
+fullScans = 0;
+right.appendChild(wrapper); flushMutations();
+assert(pendingLooks() === 1, 'move did not schedule exactly one look');
+advance(250);
+assert(fullScans === 1, 'move was not coalesced into one scan');
+assert(settled() === 0, 'moving a password announced success');
+
+// Deletion waits 250ms, then keeps the existing 400ms settling delay.
+fullScans = 0;
+right.removeChild(wrapper); flushMutations(); advance(250);
+assert(fullScans === 1, 'deletion did not look once');
+advance(399);
+assert(settled() === 0, 'deletion settled early');
+advance(1);
+assert(fullScans === 2, 'settling did not recheck the page');
+assert(settled() === 1, 'deletion did not settle');
+
+// A password inserted during the settling delay cancels the old verdict.
+body.appendChild(wrapper); flushMutations(); advance(250);
+body.removeChild(wrapper); flushMutations(); advance(250);
+var beforeRace = settled();
+body.appendChild(wrapper); flushMutations(); advance(150);
+assert(settled() === beforeRace, 'replacement password raced with the old look');
+advance(250);
+assert(settled() === beforeRace, 'replacement password did not cancel settling');
+
+// Even if its type changed first, removing the tracked box still schedules a look.
+password.type = 'text';
+body.removeChild(wrapper); flushMutations();
+assert(pendingLooks() === 1, 'tracked password removal was missed');
+
+// A box back while a going-away is settling drops that settling at once, and
+// the last change of a run is what is settled, a full debounce after it.
+advance(250);  // the look the last step scheduled
+timers = []; messages = []; fullScans = 0;
+password.type = 'password';
+body.appendChild(wrapper); flushMutations(); advance(250);
+assert(fullScans === 1 && settled() === 0, 'a box back was settled');
+body.removeChild(wrapper); flushMutations(); advance(250);
+assert(fullScans === 2 && pendingSettles() === 1, 'going-away did not settle');
+advance(350);
+// 50 ms before that settling fires, the box comes back: dropped at once. Ten ms
+// later it goes again, and the quarter second starts over from there.
+body.appendChild(wrapper); flushMutations();
+assert(pendingSettles() === 0, 'a box back left the old settling armed');
+assert(pendingLooks() === 1, 'a box back did not schedule a look');
+advance(10);
+body.removeChild(wrapper); flushMutations();
+assert(pendingSettles() === 0, 'a second going-away left the old settling armed');
+advance(40);
+assert(fullScans === 2 && settled() === 0, 'the old settling fired');
+advance(209);
+assert(fullScans === 2, 'a look ran before its debounce');
+advance(1);
+assert(fullScans === 3 && pendingSettles() === 1, 'the last going-away was not looked at');
+advance(399);
+assert(settled() === 0, 'the last going-away settled early');
+advance(1);
+assert(fullScans === 4 && settled() === 1, 'the last going-away did not settle');
+print('forms observer tests passed');
+",
+        );
+        let output = match Command::new(
+            "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc",
+        )
+        .args(["-e", &source])
+        .output()
+        {
+            Ok(output) => output,
+            Err(error) => panic!("could not run JavaScriptCore: {error}"),
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("forms observer tests passed"),
+            "stdout: {stdout}\nstderr: {stderr}"
+        );
+    }
 }

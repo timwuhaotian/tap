@@ -13,10 +13,12 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    hash::Hash,
+    ptr::NonNull,
 };
 
-use block2::RcBlock;
+use block2::{DynBlock, RcBlock};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send,
@@ -25,11 +27,15 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSCompositingOperation, NSEvent, NSEventModifierFlags,
-    NSGraphicsContext, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSApplicationDidBecomeActiveNotification, NSApplicationDidHideNotification,
+    NSApplicationDidResignActiveNotification, NSApplicationDidUnhideNotification, NSBezierPath,
+    NSColor, NSCompositingOperation, NSEvent, NSEventMask, NSEventModifierFlags, NSGraphicsContext,
+    NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
 };
 use objc2_core_graphics::CGContext;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSTimer, NSUserDefaults};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSUserDefaults,
+};
 use objc2_quartz_core::CADisplayLink;
 use tap_core::{
     browser::{Browser, Tab, TabId},
@@ -81,42 +87,87 @@ fn look() -> Look {
 }
 
 thread_local! {
-    /// How far each tab's page has been read, reported by the tick's script below.
+    /// How far each tab's page has been read, reported by the page below.
     /// The model has no such field and `web.rs` is not the strip's to change, so the
     /// numbers live here, keyed by tab, and only the live tab's is ever drawn.
     static READING: RefCell<HashMap<TabId, f64>> = RefCell::new(HashMap::new());
     /// How many tabs there were at the last report: fewer now means one of them
     /// went, and its number is the only thing left behind.
     static SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The one strip, so the tick and a reading report can ask it to draw again.
+    /// The one strip, so events and reading reports can ask it to draw again.
     static LIVE_STRIP: RefCell<Option<Retained<Strip>>> = const { RefCell::new(None) };
-    static TICKER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
+    static WATCHING: Cell<bool> = const { Cell::new(false) };
+    static PRESENT: Cell<bool> = const { Cell::new(true) };
 }
 
-/// Starts the strip's one tick, once: at 20 frames a second it is cheap, and it is
-/// what makes held-⌘ numbers, a pressed tab's give and a Settings change land
-/// without a model change to redraw on. Motion has its own frames.
-fn start_ticker() {
-    TICKER.with_borrow_mut(|slot| {
-        if slot.is_some() {
-            return;
-        }
-        let block = RcBlock::new(|_timer: std::ptr::NonNull<NSTimer>| tick());
-        // SAFETY: a repeating timer on the main run loop; its block is kept by the
-        // timer, and the timer is kept here for the app's life.
-        let timer =
-            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.05, true, &block) };
-        timer.setTolerance(0.01);
-        *slot = Some(timer);
-    });
+/// Update only the event-driven chrome state. Answers whether it changed and needs
+/// a draw; identical events and an idle row request nothing.
+fn sync_chrome(
+    last_look: &Cell<Option<Look>>,
+    cmd_held: &Cell<bool>,
+    look: Look,
+    command: bool,
+) -> bool {
+    let held = look.shortcuts && command;
+    let changed = last_look.get() != Some(look) || cmd_held.get() != held;
+    last_look.set(Some(look));
+    cmd_held.set(held);
+    changed
 }
 
-fn tick() {
+fn sync_flags(command: Option<bool>) {
     LIVE_STRIP.with_borrow(|slot| {
         if let Some(strip) = slot {
-            strip.tick();
+            strip.refresh(command);
         }
     });
+}
+/// Held-⌘ follows modifier events, including its reset while Tap is away or hidden.
+/// Settings already redraw through `prefs::apply`/`window::bar_changed`; a draw also
+/// synchronizes this state. Nothing polls while the row is idle.
+fn install_events() {
+    if WATCHING.replace(true) {
+        return;
+    }
+    let block: RcBlock<dyn Fn(NonNull<NSEvent>) -> *mut NSEvent> =
+        RcBlock::new(|event: NonNull<NSEvent>| {
+            // SAFETY: AppKit hands a live event to the monitor for this call.
+            let event = unsafe { event.as_ref() };
+            sync_flags(Some(
+                event
+                    .modifierFlags()
+                    .contains(NSEventModifierFlags::Command),
+            ));
+            std::ptr::from_ref(event).cast_mut()
+        });
+    let block: &DynBlock<dyn Fn(NonNull<NSEvent>) -> *mut NSEvent> = &block;
+    // SAFETY: a flags-changed monitor for this app's own events, alive for the app.
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::FlagsChanged, block)
+    };
+    std::mem::forget(monitor);
+
+    let center = NSNotificationCenter::defaultCenter();
+    // SAFETY: AppKit's own notification names, read as the constants they are.
+    for (name, present) in unsafe {
+        [
+            (NSApplicationDidBecomeActiveNotification, true),
+            (NSApplicationDidUnhideNotification, true),
+            (NSApplicationDidResignActiveNotification, false),
+            (NSApplicationDidHideNotification, false),
+        ]
+    } {
+        let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+            PRESENT.set(present);
+            sync_flags((!present).then_some(false));
+        });
+        // SAFETY: the centre keeps the observer for the app's life; the block holds
+        // no view, finding the app-lifetime strip only when the notification arrives.
+        let token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+        };
+        std::mem::forget(token);
+    }
 }
 
 /// Where the row lays out each of its slots, as the bench aims a hand at them: left,
@@ -296,10 +347,11 @@ fn heading_width(name: &str) -> f64 {
         .min(palette::TAB_WIDTH)
 }
 
-/// The row's geometry: headings keep their width, and the live tab has room for its
-/// cross, or for the field while editing. The plus stays before the trailing doors.
-/// The tabs share what is left and narrow without limit, as Chrome's do, so the row
-/// always fits: it never scrolls.
+/// The row's geometry: headings keep their width while there is room, and never take
+/// what the live tab keeps for its cross, or the field while editing: they scale down
+/// to that first. The plus stays before the trailing doors. The tabs share what is
+/// left and narrow without limit, as Chrome's do, so the row always fits: it never
+/// scrolls.
 fn layout(
     width: f64,
     slots: &[Slot],
@@ -309,10 +361,12 @@ fn layout(
 ) -> Layout {
     let count = slots.len();
     let top = (palette::STRIP - palette::ROW) / 2.0;
-    let room = (width - palette::LIGHTS - trailing - palette::PLUS - 12.0).max(0.0);
-    #[allow(clippy::cast_precision_loss)] // a row never holds 2^52 tabs
-    let gaps = palette::TAB_GAP * count.saturating_sub(1) as f64;
-    let headings: f64 = slots
+    let end = (width - trailing).max(0.0);
+    let start = palette::LIGHTS.min(end);
+    let room = (end - start - palette::PLUS - 12.0).max(0.0);
+    #[allow(clippy::cast_precision_loss)] // a row never holds 2^52 slots
+    let gap_count = count.saturating_sub(1) as f64;
+    let full_headings: f64 = slots
         .iter()
         .map(|s| match s {
             Slot::Heading(w) => *w,
@@ -321,30 +375,56 @@ fn layout(
         .sum();
     let tabs_count = slots.iter().filter(|s| **s == Slot::Tab).count();
     let active = active.filter(|&i| slots.get(i) == Some(&Slot::Tab));
-    let avail = (room - gaps - headings).max(0.0);
-    #[allow(clippy::cast_precision_loss)]
-    let shared = avail / tabs_count.max(1) as f64;
-    let special = editing.or(active.filter(|_| shared < palette::TAB_TITLED));
-    let reserved = if editing.is_some() {
+    // The most each tab could get before anything gives way, headings at full width
+    // and every gap in place. The live tab is kept `TAB_TITLED` (so it stays titled and
+    // clickable) once that is less, whatever the headings and gaps then give up.
+    #[allow(clippy::cast_precision_loss)] // a row never holds 2^52 slots
+    let widest = (room - full_headings - palette::TAB_GAP * gap_count) / tabs_count.max(1) as f64;
+    let special = editing.or(active.filter(|_| widest < palette::TAB_TITLED));
+    // What the special tab keeps before the headings take any: the headings scale
+    // down to it, rather than swallowing the live tab or the field in a narrow window.
+    let keep = if editing.is_some() {
         palette::FIELD.min(room * 0.6)
     } else if special.is_some() {
         palette::TAB_TITLED
     } else {
         0.0
-    }
-    .min(avail);
+    };
+    let heading_room = (room - keep).max(0.0);
+    // Gaps give way first, then headings, both short of what the special tab keeps.
+    // Beyond that the tabs are zero-width rather than spilling under the doors; the
+    // plus keeps its own reserved room. A heading's width is the scale on its own name,
+    // so the headings together are the room they got, to the point.
+    let headings = if full_headings > heading_room && full_headings > 0.0 {
+        heading_room
+    } else {
+        full_headings
+    };
+    let heading_scale = if full_headings > 0.0 {
+        headings / full_headings
+    } else {
+        1.0
+    };
+    let gap = if gap_count == 0.0 {
+        palette::TAB_GAP
+    } else {
+        palette::TAB_GAP.min(((room - headings - keep) / gap_count).max(0.0))
+    };
+    let gaps = gap * gap_count;
+    let avail = (room - gaps - headings).max(0.0);
+    let reserved = keep.min(avail);
     let others = tabs_count.saturating_sub(usize::from(special.is_some()));
     #[allow(clippy::cast_precision_loss)]
     let each = if others == 0 {
-        palette::TAB_WIDTH
+        avail.min(palette::TAB_WIDTH)
     } else {
         ((avail - reserved) / others as f64).min(palette::TAB_WIDTH)
     };
-    let mut x = palette::LIGHTS;
+    let mut x = start;
     let mut tabs = Vec::with_capacity(count);
     for (index, slot) in slots.iter().enumerate() {
         let w = match slot {
-            Slot::Heading(w) => *w,
+            Slot::Heading(w) => *w * heading_scale,
             Slot::Tab if special == Some(index) => reserved.max(each),
             Slot::Tab => each,
         };
@@ -352,13 +432,13 @@ fn layout(
             NSPoint::new(x, top),
             NSSize::new(w, palette::ROW),
         ));
-        x += w + palette::TAB_GAP;
+        x += w + gap;
     }
+    let plus_x = (x + 2.0).min(end);
     let plus = NSRect::new(
-        NSPoint::new(x + 2.0, top),
-        NSSize::new(palette::PLUS, palette::ROW),
+        NSPoint::new(plus_x, top),
+        NSSize::new(palette::PLUS.min(end - plus_x), palette::ROW),
     );
-    let end = width - trailing;
     Layout { tabs, plus, end }
 }
 
@@ -479,6 +559,45 @@ fn contains(rect: NSRect, point: NSPoint) -> bool {
         && point.x < rect.origin.x + rect.size.width
         && point.y >= rect.origin.y
         && point.y < rect.origin.y + rect.size.height
+}
+
+/// One membership index per drag/draw pass, rather than a scan of the run per row slot.
+fn id_set<T: Eq + Hash + Copy>(ids: &[T]) -> HashSet<T> {
+    ids.iter().copied().collect()
+}
+
+/// The live pill's actual starting rectangle, its destination tab, and its progress.
+type Live = (Option<NSRect>, Option<TabId>, Glide);
+
+/// Retarget from the pill visible now, not from the destination of an interrupted trip.
+fn retarget_live(
+    live: &mut Live,
+    active: Option<TabId>,
+    current: Option<NSRect>,
+    curve: Curve,
+) -> bool {
+    if live.1 == active {
+        return false;
+    }
+    let previous = live.1;
+    live.0 = previous.and(current);
+    live.1 = active;
+    if previous.is_some() {
+        live.2.restart(curve);
+    }
+    previous.is_some()
+}
+
+fn glide_pill(start: Option<NSRect>, target: NSRect, progress: f64) -> NSRect {
+    let Some(start) = start else { return target };
+    let lerp = |a: f64, b: f64| a + (b - a) * progress;
+    NSRect::new(
+        NSPoint::new(lerp(start.origin.x, target.origin.x), target.origin.y),
+        NSSize::new(
+            lerp(start.size.width, target.size.width),
+            target.size.height,
+        ),
+    )
 }
 
 /// The window's answer to a double click on its title bar, as System Settings ›
@@ -679,9 +798,9 @@ pub struct Ivars {
     click: RefCell<Option<Click>>,
     /// Frames while something moves, paused when nothing does.
     frames: Frames,
-    /// The live tab's pill on its way from the tab that was live (Search's
-    /// `matchedGeometryEffect("live")` on `glide`): from, to, and how far along.
-    live: RefCell<(Option<TabId>, Option<TabId>, Glide)>,
+    /// The live tab's pill on its way from the rectangle actually showing when the
+    /// destination changed (Search's `matchedGeometryEffect("live")` on `glide`).
+    live: RefCell<Live>,
 }
 
 define_class!(
@@ -842,23 +961,22 @@ impl Strip {
         // SAFETY: NSView's designated initialiser.
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         LIVE_STRIP.with_borrow_mut(|slot| *slot = Some(view.clone()));
-        start_ticker();
+        install_events();
+        view.refresh(None);
         view
     }
 
-    /// The tick's work, twenty times a second: watch ⌘ and Kept for changes no model
-    /// change announces. It never runs a script in the page (see `page_read`). Nothing that moves runs on it: twenty steps a second read as
-    /// steps, so motion runs on the display's frames.
-    fn tick(&self) {
-        let look = look();
-        if self.ivars().last_look.get() != Some(look) {
-            self.ivars().last_look.set(Some(look));
-            self.setNeedsDisplay(true);
-        }
-        let held = look.shortcuts
-            && NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command);
-        if held != self.ivars().cmd_held.get() {
-            self.ivars().cmd_held.set(held);
+    /// Synchronize event-driven state; `None` reads the current modifier flags.
+    fn refresh(&self, command: Option<bool>) {
+        let command = command.unwrap_or_else(|| {
+            NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command)
+        });
+        if sync_chrome(
+            &self.ivars().last_look,
+            &self.ivars().cmd_held,
+            look(),
+            command,
+        ) {
             self.setNeedsDisplay(true);
         }
     }
@@ -1341,6 +1459,7 @@ impl Strip {
                 Carried::Tabs { lead, run } => {
                     let me = browser.tab(*lead)?;
                     let block = (me.is_pinned(), group_of(me));
+                    let carried = id_set(run);
                     // Each tab of the block on its own, the carried run as one.
                     let mut spans: Vec<(f64, f64)> = Vec::new();
                     let mut at: Option<usize> = None;
@@ -1355,7 +1474,7 @@ impl Strip {
                         if tab.id == *lead {
                             lead_x = Some(rect.origin.x);
                         }
-                        if !run.contains(&tab.id) {
+                        if !carried.contains(&tab.id) {
                             spans.push(span);
                         } else if let Some(open) = at {
                             spans[open].1 = span.1;
@@ -1526,7 +1645,7 @@ impl Strip {
             width: layout.plus.size.width,
             from: None,
         });
-        let switched = self.switch_live(browser.active());
+        let switched = self.switch_live(browser, row, layout, browser.active());
         let curve = if moved || switched {
             Curve::settle_now()
         } else {
@@ -1562,24 +1681,38 @@ impl Strip {
         }
     }
 
-    /// Another tab is live: the pill sets off from the one that was. Answers whether
-    /// it did.
-    fn switch_live(&self, active: Option<TabId>) -> bool {
-        let mut live = self.ivars().live.borrow_mut();
-        if live.1 == active {
+    /// Another tab is live: the pill sets off from what is actually drawn, including
+    /// partway through an earlier trip. Answers whether it did.
+    fn switch_live(
+        &self,
+        browser: &Browser,
+        row: &[Item],
+        layout: &Layout,
+        active: Option<TabId>,
+    ) -> bool {
+        if self.ivars().live.borrow().1 == active {
             return false;
         }
-        let from = live.1.take();
-        *live = (from, active, live.2);
-        if from.is_some() {
-            live.2.restart(Curve::glide_now());
-        }
-        from.is_some()
+        let current = {
+            let flock = self.ivars().flock.borrow();
+            let at = |key: &Key, rect: NSRect| {
+                (
+                    drawn_rect(&flock, key, rect),
+                    flock.place(key).map_or(1.0, |p| p.alpha),
+                )
+            };
+            self.live_pill(browser, row, layout, &at)
+        };
+        retarget_live(
+            &mut self.ivars().live.borrow_mut(),
+            active,
+            current,
+            Curve::glide_now(),
+        )
     }
 
-    /// The live tab's pill where it is this frame: between the tab it left and the
-    /// one it is going to, each where it is drawn now, so it stays on them while they
-    /// move too.
+    /// The live tab's pill where it is this frame: from the rectangle where its latest
+    /// trip began to the destination where that tab is drawn now.
     fn live_pill(
         &self,
         browser: &Browser,
@@ -1597,24 +1730,13 @@ impl Strip {
                 .map(|(_, rect)| at(&Key::Tab(id), *rect).0)
         };
         let target = drawn(to?)?;
-        let Some(start) = from.and_then(drawn) else {
-            return Some(target);
-        };
-        let t = glide.progress();
-        let lerp = |a: f64, b: f64| a + (b - a) * t;
-        Some(NSRect::new(
-            NSPoint::new(lerp(start.origin.x, target.origin.x), target.origin.y),
-            NSSize::new(
-                lerp(start.size.width, target.size.width),
-                target.size.height,
-            ),
-        ))
+        Some(glide_pill(from, target, glide.progress()))
     }
 
     /// The carried slot (or group) where the hand has it.
-    fn hold_carried(&self, browser: &Browser, row: &[Item], layout: &Layout) -> Vec<Key> {
+    fn hold_carried(&self, browser: &Browser, row: &[Item], layout: &Layout) -> HashSet<Key> {
         let Some(grab) = self.ivars().grab.borrow().clone().filter(|g| g.carrying) else {
-            return Vec::new();
+            return HashSet::new();
         };
         let x = grab.origin + grab.travel;
         let mut flock = self.ivars().flock.borrow_mut();
@@ -1626,16 +1748,17 @@ impl Strip {
                     .find(|(item, _)| matches!(item, Item::Tab(index) if browser.tabs()[*index].id == *lead))
                     .map(|(_, rect)| rect.origin.x)
                 else {
-                    return Vec::new();
+                    return HashSet::new();
                 };
-                let mut held = Vec::new();
+                let run = id_set(run);
+                let mut held = HashSet::new();
                 for (item, rect) in row.iter().zip(&layout.tabs) {
                     if let Item::Tab(index) = item
                         && run.contains(&browser.tabs()[*index].id)
                     {
                         let key = Key::Tab(browser.tabs()[*index].id);
                         flock.hold(&key, rect.origin.x + (x - lead_x));
-                        held.push(key);
+                        held.insert(key);
                     }
                 }
                 held
@@ -1649,14 +1772,14 @@ impl Strip {
                     })
                     .map(|(_, rect)| rect.origin.x)
                 else {
-                    return Vec::new();
+                    return HashSet::new();
                 };
-                let mut held = Vec::new();
+                let mut held = HashSet::new();
                 for (item, rect) in row.iter().zip(&layout.tabs) {
                     if in_group(browser, item, group) {
                         let key = key_of(browser, item);
                         flock.hold(&key, rect.origin.x + (x - heading_x));
-                        held.push(key);
+                        held.insert(key);
                     }
                 }
                 held
@@ -1679,7 +1802,14 @@ impl Strip {
             NSSize::new(dirty.size.width + 48.0, dirty.size.height + 48.0),
         );
         // Read on every draw, so a Settings change is in the next frame (see `Look`).
+        // This also keeps the cached state event-driven: no idle settings poll.
         let look = look();
+        sync_chrome(
+            &self.ivars().last_look,
+            &self.ivars().cmd_held,
+            look,
+            PRESENT.get() && NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command),
+        );
         palette::GROUND.resolve(dark).setFill();
         NSBezierPath::fillRect(bounds);
         if !look.bar {
@@ -1695,7 +1825,7 @@ impl Strip {
         // A row too long for the window stops at the doors rather than running under them.
         NSBezierPath::clipRect(NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(bounds.size.width - trailing, bounds.size.height),
+            NSSize::new((bounds.size.width - trailing).max(0.0), bounds.size.height),
         ));
         let _ = rt::read(|browser| {
             let (row, editing, layout) = self.row_layout(browser, bounds.size.width, trailing);
@@ -2614,6 +2744,37 @@ mod tests {
         vec![Slot::Tab; count]
     }
 
+    static HASHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct Probe(usize);
+
+    impl Hash for Probe {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            HASHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.hash(state);
+        }
+    }
+
+    #[test]
+    fn carried_membership_is_indexed_once_then_queried_once_per_slot() {
+        let ids: Vec<Probe> = (0..256).map(Probe).collect();
+        HASHES.store(0, std::sync::atomic::Ordering::Relaxed);
+        let carried = id_set(&ids);
+        assert_eq!(
+            HASHES.load(std::sync::atomic::Ordering::Relaxed),
+            ids.len(),
+            "one hash per id to build the pass's index"
+        );
+        HASHES.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(ids.iter().all(|id| carried.contains(id)));
+        assert_eq!(
+            HASHES.load(std::sync::atomic::Ordering::Relaxed),
+            ids.len(),
+            "one hash per row slot, not a scan of the carried run"
+        );
+    }
+
     #[test]
     fn tabs_keep_their_width_until_the_row_is_full_then_give_way() {
         let wide = layout(1600.0, &tabs(3), None, palette::HELM, None);
@@ -2810,6 +2971,37 @@ mod tests {
     }
 
     #[test]
+    fn a_second_switch_starts_from_the_rect_visible_mid_glide() {
+        let rect = |x, width| NSRect::new(NSPoint::new(x, 11.0), NSSize::new(width, palette::ROW));
+        let a = rect(0.0, 100.0);
+        let b = rect(200.0, 140.0);
+        let c = rect(400.0, 180.0);
+        let mut live: Live = (Some(a), Some(TabId(2)), Glide::default());
+        live.2.restart(Curve::GLIDE);
+        for _ in 0..4 {
+            live.2.step(1.0 / 60.0);
+        }
+        let visible = glide_pill(live.0, b, live.2.progress());
+        assert!(visible.origin.x > a.origin.x && visible.origin.x < b.origin.x);
+        assert!(visible.size.width > a.size.width && visible.size.width < b.size.width);
+
+        assert!(retarget_live(
+            &mut live,
+            Some(TabId(3)),
+            Some(visible),
+            Curve::GLIDE
+        ));
+        assert_eq!(
+            glide_pill(live.0, c, live.2.progress()),
+            visible,
+            "A→B→C starts at the interpolated A→B rectangle, with no jump to B"
+        );
+        live.2.step(1.0 / 60.0);
+        let onward = glide_pill(live.0, c, live.2.progress());
+        assert!(onward.origin.x > visible.origin.x);
+    }
+
+    #[test]
     fn the_live_tab_widens_into_the_field() {
         let row = layout(1600.0, &tabs(3), Some(1), palette::HELM, None);
         assert!((row.tabs[1].size.width - palette::FIELD).abs() < f64::EPSILON);
@@ -2854,6 +3046,106 @@ mod tests {
                 Some(count - 1)
             );
         }
+    }
+
+    #[test]
+    fn every_slot_and_the_plus_stay_inside_the_room_even_when_it_runs_out() {
+        let cases = [
+            (80.0, 1),
+            (120.0, 30),
+            (190.0, 1),
+            (220.0, 1_000),
+            (700.0, 1_000),
+        ];
+        for (width, count) in cases {
+            for editing in [None, Some(count / 2)] {
+                let mut slots = tabs(count);
+                if count > 2 {
+                    slots[0] = Slot::Heading(180.0);
+                    slots[1] = Slot::Heading(150.0);
+                }
+                let row = layout(width, &slots, editing, palette::HELM, Some(count / 2));
+                let boundary = (width - palette::HELM).max(0.0);
+                assert!((row.end - boundary).abs() < f64::EPSILON);
+                for rect in row.tabs.iter().chain([&row.plus]) {
+                    assert!(rect.origin.x.is_finite() && rect.size.width.is_finite());
+                    assert!(rect.origin.x >= -f64::EPSILON, "left outside: {rect:?}");
+                    assert!(rect.size.width >= 0.0, "negative width: {rect:?}");
+                    assert!(
+                        rect.origin.x + rect.size.width <= row.end + f64::EPSILON,
+                        "inside trailing doors at width {width}, count {count}: {rect:?}, end {}",
+                        row.end
+                    );
+                }
+                for pair in row.tabs.windows(2) {
+                    assert!(
+                        pair[1].origin.x + f64::EPSILON >= pair[0].origin.x + pair[0].size.width,
+                        "slots overlap at width {width}, count {count}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_headings_give_way_to_the_live_tab_and_the_field_in_a_narrow_window() {
+        let row = [Slot::Heading(180.0), Slot::Heading(150.0), Slot::Tab];
+        // 560pt: 328 of room, and the two headings alone want 330.
+        let live = layout(560.0, &row, None, palette::HELM, Some(2));
+        let tab = live.tabs[2];
+        assert!(
+            titled(tab),
+            "the live tab keeps its title and cross: {}",
+            tab.size.width
+        );
+        assert!((tab.size.width - palette::TAB_TITLED).abs() < 1e-9);
+        assert!(tab.origin.x >= palette::LIGHTS);
+        assert!(tab.origin.x + tab.size.width <= live.end);
+        assert!(
+            live.tabs[0].size.width > 0.0 && live.tabs[0].size.width < 180.0,
+            "headings scaled, not gone: {:?}",
+            live.tabs[0]
+        );
+        assert!(live.tabs[1].size.width > 0.0 && live.tabs[1].size.width < 150.0);
+        // In proportion, as one row of headings.
+        assert!((live.tabs[0].size.width / live.tabs[1].size.width - 180.0 / 150.0).abs() < 1e-9);
+        // A press on it takes the tab, and on its cross the cross.
+        assert_eq!(
+            slot_at(
+                &live,
+                NSPoint::new(tab.origin.x + 4.0, 20.0),
+                palette::STRIP
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            slot_at(&live, close_rect(tab).origin, palette::STRIP),
+            Some(2)
+        );
+        // No live tab: nothing is kept for one, the headings take the room.
+        let none = layout(560.0, &row, None, palette::HELM, None);
+        assert_eq!(none.tabs[2].size.width, 0.0);
+        // Room to spare: the headings stay as wide as their names.
+        let wide = layout(900.0, &row, None, palette::HELM, Some(2));
+        assert!(
+            (wide.tabs[0].size.width - 180.0).abs() < 1e-9
+                && (wide.tabs[1].size.width - 150.0).abs() < 1e-9
+        );
+        assert!(wide.tabs[2].size.width > palette::TAB_TITLED);
+
+        // Editing: the field has room to type in, the headings stay.
+        let editing = layout(560.0, &row, Some(2), palette::HELM, Some(2));
+        let field_tab = editing.tabs[2];
+        assert!(field_tab.origin.x >= palette::LIGHTS);
+        assert!(field_tab.origin.x + field_tab.size.width <= editing.end);
+        assert!(
+            editing.tabs[0].size.width > 0.0 && editing.tabs[1].size.width > 0.0,
+            "headings scaled, not gone"
+        );
+        let field = palette::field_frame(palette::text_line(field_tab, 12.0, 30.0));
+        assert!(field.size.width >= 100.0, "a usable field: {field:?}");
+        assert!(field.origin.x >= palette::LIGHTS);
+        assert!(field.origin.x + field.size.width <= editing.end);
     }
 
     #[test]
@@ -3011,6 +3303,41 @@ mod tests {
             (down.origin.x + down.size.width / 2.0 - 193.0).abs() < 0.01,
             "about its centre"
         );
+    }
+
+    #[test]
+    fn chrome_redraws_only_on_modifier_or_settings_edges() {
+        let plain = Look {
+            icons: true,
+            reading: false,
+            give: true,
+            shortcuts: true,
+            address: false,
+            bar: false,
+            light: false,
+        };
+        let last = Cell::new(None);
+        let held = Cell::new(false);
+        assert!(sync_chrome(&last, &held, plain, false), "first state");
+        assert!(!sync_chrome(&last, &held, plain, false), "idle: no draw");
+        assert!(sync_chrome(&last, &held, plain, true), "⌘ down");
+        assert!(held.get());
+        assert!(
+            !sync_chrome(&last, &held, plain, true),
+            "held: no polling draw"
+        );
+        assert!(
+            sync_chrome(&last, &held, plain, false),
+            "⌘ up or app hidden"
+        );
+        assert!(!held.get());
+        let without_shortcuts = Look {
+            shortcuts: false,
+            ..plain
+        };
+        assert!(sync_chrome(&last, &held, without_shortcuts, true));
+        assert!(!held.get(), "turning shortcuts off clears a held ⌘ face");
+        assert!(!sync_chrome(&last, &held, without_shortcuts, true));
     }
 
     #[test]

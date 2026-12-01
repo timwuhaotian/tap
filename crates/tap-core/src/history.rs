@@ -22,6 +22,8 @@ use crate::{
 pub const MOST_VISITS: i64 = 1_000_000_000;
 /// The file keeps this many places, those visited least and longest ago going first.
 const KEPT: usize = 2_000;
+/// New pages collect in a small batch before runtime pruning sorts them again.
+const PRUNE_BATCH: usize = 128;
 /// Seconds from 1970 to 2001, where Swift's `Date` counts from.
 const APPLE_EPOCH: f64 = 978_307_200.0;
 
@@ -258,6 +260,8 @@ struct Inner {
     visits: HashMap<String, Visit>,
     page_text: HashMap<String, PageText>,
     visited_hosts: HashSet<String>,
+    #[cfg(test)]
+    trim_calls: usize,
 }
 
 impl Inner {
@@ -274,6 +278,62 @@ impl Inner {
             self.visited_hosts.insert(text.host.clone());
         }
         self.page_text.insert(key.to_owned(), text);
+    }
+
+    fn ranked(&self, now: f64) -> Vec<(f64, &Visit)> {
+        // Scores worked out once each, not inside the comparator (`score` is an `exp`).
+        let mut list: Vec<(f64, &Visit)> = self
+            .visits
+            .values()
+            .map(|visit| (score(visit, now), visit))
+            .collect();
+        list.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.key.cmp(&b.1.key)));
+        list
+    }
+
+    /// The newest date anything here was visited: what scores are measured from when the
+    /// clock is behind it.
+    fn effective_now(&self, now: f64) -> f64 {
+        self.visits
+            .values()
+            .map(|visit| visit.last)
+            .fold(now, f64::max)
+    }
+
+    /// Keeps the same best `KEPT` as the file, and drops every derived trace of the rest.
+    /// Irreversible, so the ranking runs against the newest visit: a clock set back (or a
+    /// file from ahead of it) would otherwise tie every later visit on recency and keep
+    /// the alphabetically first places, dropping the ones visited last.
+    fn trim(&mut self, now: f64) -> bool {
+        if self.visits.len() <= KEPT {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            self.trim_calls += 1;
+        }
+        let kept: HashSet<String> = {
+            let mut list = self.ranked(self.effective_now(now));
+            list.truncate(KEPT);
+            list.into_iter()
+                .map(|(_, visit)| visit.key.clone())
+                .collect()
+        };
+        self.visits.retain(|key, _| kept.contains(key));
+        self.page_text.retain(|key, _| kept.contains(key));
+        self.visited_hosts = self
+            .page_text
+            .values()
+            .filter(|text| !text.host.is_empty())
+            .map(|text| text.host.clone())
+            .collect();
+        true
+    }
+
+    fn trim_runtime(&mut self, now: f64) {
+        if self.visits.len() > KEPT + PRUNE_BATCH {
+            self.trim(now);
+        }
     }
 }
 
@@ -302,6 +362,8 @@ impl History {
             };
             inner.visits.insert(merged.key.clone(), merged);
         }
+        // No clock here: the newest visit is what the rest are measured from.
+        cleaned |= inner.trim(f64::NEG_INFINITY);
         let keys: Vec<String> = inner.visits.keys().cloned().collect();
         for key in keys {
             inner.remember(&key);
@@ -314,17 +376,11 @@ impl History {
         ))
     }
 
-    /// The file as Search writes it: the most-visited-lately first, capped.
+    /// The file as Search writes it: the most-visited-lately first, capped the same way
+    /// [`History::load`] caps it.
     #[must_use]
     pub fn encode(&self, now: f64) -> Vec<u8> {
-        // Scores worked out once each, not inside the comparator (`score` is an `exp`).
-        let mut list: Vec<(f64, &Visit)> = self
-            .inner
-            .visits
-            .values()
-            .map(|visit| (score(visit, now), visit))
-            .collect();
-        list.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.key.cmp(&b.1.key)));
+        let mut list = self.inner.ranked(self.inner.effective_now(now));
         list.truncate(KEPT);
         let list: Vec<&Visit> = list.into_iter().map(|(_, visit)| visit).collect();
         serde_json::to_vec(&list).unwrap_or_default()
@@ -400,6 +456,7 @@ impl History {
         if fresh {
             inner.keep_text(&key, text);
         }
+        inner.trim_runtime(now);
         true
     }
 
@@ -408,6 +465,15 @@ impl History {
     /// same file brought in twice doesn't count every visit twice. Answers whether it was
     /// a place Tap keeps.
     pub fn take(&mut self, url: &str, title: &str, count: i64, last: f64) -> bool {
+        if !self.take_one(url, title, count, last) {
+            return false;
+        }
+        let inner = Arc::make_mut(&mut self.inner);
+        inner.trim_runtime(last);
+        true
+    }
+
+    fn take_one(&mut self, url: &str, title: &str, count: i64, last: f64) -> bool {
         if !is_web(url) {
             return false;
         }
@@ -461,10 +527,14 @@ impl History {
         let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(data) else {
             return 0;
         };
-        rows.into_iter()
+        let taken = rows
+            .into_iter()
             .filter_map(|row| serde_json::from_value::<Row>(row).ok())
-            .filter(|row| self.take(&row.url, &row.title, row.count, row.last.unwrap_or(now)))
-            .count()
+            .filter(|row| self.take_one(&row.url, &row.title, row.count, row.last.unwrap_or(now)))
+            .count();
+        // One frecency ordering for the whole import, never one for every row.
+        Arc::make_mut(&mut self.inner).trim(now);
+        taken
     }
 
     /// The page's title arrived, or changed. Answers whether anything changed.
@@ -661,6 +731,25 @@ mod tests {
 
     fn path(url: &str) -> String {
         Url::parse(url).map(|u| u.path()).unwrap_or_default()
+    }
+
+    fn assert_derived(history: &History) {
+        assert_eq!(history.inner.page_text.len(), history.inner.visits.len());
+        assert!(
+            history
+                .inner
+                .page_text
+                .keys()
+                .all(|key| history.inner.visits.contains_key(key))
+        );
+        let hosts: HashSet<String> = history
+            .inner
+            .page_text
+            .values()
+            .filter(|text| !text.host.is_empty())
+            .map(|text| text.host.clone())
+            .collect();
+        assert_eq!(history.inner.visited_hosts, hosts);
     }
 
     #[test]
@@ -1019,6 +1108,199 @@ mod tests {
             .map(|s| s.title)
             .collect();
         assert_eq!(titles, ["Host", "Path"]);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)] // the fixture stays below 2^52
+    fn runtime_and_import_pruning_keep_the_best_and_rebuild_derived_indexes() {
+        let total = KEPT + PRUNE_BATCH + 1;
+        let mut runtime = History::default();
+        for i in 0..total {
+            runtime.record(
+                &format!("https://host{i:05}.example/"),
+                "Page",
+                NOW - (total - i) as f64 * 86_400.0,
+            );
+        }
+        assert_eq!(runtime.len(), KEPT, "a batch goes back to the kept cap");
+        assert_eq!(runtime.inner.trim_calls, 1, "one sort for the whole batch");
+        assert!(
+            !runtime
+                .inner
+                .visits
+                .contains_key("https://host00000.example/")
+        );
+        assert!(
+            !runtime
+                .inner
+                .visits
+                .contains_key("https://host00128.example/")
+        );
+        assert!(
+            runtime
+                .inner
+                .visits
+                .contains_key("https://host00129.example/")
+        );
+        assert_derived(&runtime);
+        assert!(!runtime.inner.visited_hosts.contains("host00000.example"));
+        assert!(runtime.inner.visited_hosts.contains("host00129.example"));
+
+        let rows: Vec<Visit> = (0..total)
+            .map(|i| Visit {
+                url: format!("https://import{i:05}.example/"),
+                key: String::new(),
+                title: "Imported".to_owned(),
+                count: 1,
+                last: NOW - (total - i) as f64 * 86_400.0,
+            })
+            .collect();
+        let data = serde_json::to_vec(&rows).unwrap_or_default();
+        let mut imported = History::default();
+        assert_eq!(imported.take_file(&data, NOW), total);
+        assert_eq!(
+            imported.len(),
+            KEPT,
+            "an import prunes once at its boundary"
+        );
+        assert_eq!(
+            imported.inner.trim_calls, 1,
+            "one sort for the whole import"
+        );
+        assert!(
+            !imported
+                .inner
+                .visits
+                .contains_key("https://import00000.example/")
+        );
+        assert!(
+            imported
+                .inner
+                .visits
+                .contains_key("https://import00129.example/")
+        );
+        assert_derived(&imported);
+    }
+
+    fn ahead_url(prefix: &str, i: usize) -> String {
+        format!("https://{prefix}{i:05}.example/")
+    }
+
+    /// Each visit a day further ahead of the clock, the newest last.
+    #[allow(clippy::cast_precision_loss)] // the fixture stays below 2^52
+    fn ahead(i: usize) -> f64 {
+        NOW + (i + 1) as f64 * 86_400.0
+    }
+
+    #[allow(clippy::cast_precision_loss)] // the fixture stays below 2^52
+    fn ahead_rows(prefix: &str, total: usize) -> Vec<Visit> {
+        (0..total)
+            .map(|i| Visit {
+                url: ahead_url(prefix, i),
+                key: String::new(),
+                title: String::new(),
+                count: 1,
+                last: ahead(i),
+            })
+            .collect()
+    }
+
+    /// A clock set back, or a file dated ahead of it: every visit later than the clock
+    /// would tie on recency, and the tie falls to the address, so trimming kept the
+    /// alphabetically first places and dropped the ones visited last.
+    #[test]
+    fn pruning_keeps_the_newest_visits_when_the_clock_is_behind_them() {
+        let url = ahead_url;
+
+        let mut imported = History::default();
+        let data = serde_json::to_vec(&ahead_rows("import", KEPT + 1)).unwrap_or_default();
+        assert_eq!(imported.take_file(&data, NOW), KEPT + 1);
+        assert_eq!(
+            imported.len(),
+            KEPT,
+            "an import prunes once at its boundary"
+        );
+        assert!(
+            !imported.inner.visits.contains_key(&url("import", 0)),
+            "the oldest goes"
+        );
+        assert!(
+            imported.inner.visits.contains_key(&url("import", KEPT)),
+            "the newest stays"
+        );
+        assert_derived(&imported);
+
+        let total = KEPT + PRUNE_BATCH + 1;
+        let mut runtime = History::default();
+        for i in 0..total - 1 {
+            assert!(runtime.record(&url("runtime", i), "Page", ahead(i)));
+        }
+        assert_eq!(
+            runtime.inner.trim_calls, 0,
+            "nothing to prune before the batch"
+        );
+        // The clock set back to before every one of them for the visit that prunes.
+        assert!(runtime.record(&url("runtime", total - 1), "Page", NOW));
+        assert_eq!(runtime.len(), KEPT, "a batch goes back to the kept cap");
+        assert_eq!(runtime.inner.trim_calls, 1, "one sort for the whole batch");
+        for i in [0, PRUNE_BATCH - 1, total - 1] {
+            assert!(
+                !runtime.inner.visits.contains_key(&url("runtime", i)),
+                "{i} is among the oldest and goes"
+            );
+        }
+        for i in [PRUNE_BATCH, total - 2] {
+            assert!(
+                runtime.inner.visits.contains_key(&url("runtime", i)),
+                "{i} is among the newest and stays"
+            );
+        }
+        assert_derived(&runtime);
+        assert!(!runtime.inner.visited_hosts.contains("runtime00000.example"));
+        assert!(
+            runtime
+                .inner
+                .visited_hosts
+                .contains(&format!("runtime{i:05}.example", i = total - 2))
+        );
+
+        // The file is capped the same way, from the same ranking.
+        let file = runtime.encode(NOW);
+        let order: Vec<String> = serde_json::from_slice::<Vec<Visit>>(&file)
+            .unwrap()
+            .into_iter()
+            .map(|visit| visit.url)
+            .collect();
+        assert_eq!(order.len(), KEPT);
+        assert_eq!(order[0], url("runtime", total - 2), "the newest first");
+        assert!(
+            !order.contains(&url("runtime", total - 1)),
+            "what pruning dropped is not written back"
+        );
+    }
+
+    /// The same for places brought in one at a time, which prune at the batch boundary.
+    #[test]
+    #[allow(clippy::cast_precision_loss)] // the fixture stays below 2^52
+    fn taking_place_after_place_keeps_the_newest_when_the_clock_is_behind_them() {
+        let url = ahead_url;
+        let total = KEPT + PRUNE_BATCH + 1;
+        let mut taken = History::default();
+        for i in 0..total - 1 {
+            assert!(taken.take(&url("taken", i), "Page", 1, ahead(i)));
+        }
+        assert!(taken.take(&url("taken", total - 1), "Page", 1, NOW));
+        assert_eq!(taken.len(), KEPT);
+        assert_eq!(taken.inner.trim_calls, 1);
+        assert!(
+            !taken
+                .inner
+                .visits
+                .contains_key(&url("taken", PRUNE_BATCH - 1))
+        );
+        assert!(taken.inner.visits.contains_key(&url("taken", PRUNE_BATCH)));
+        assert!(taken.inner.visits.contains_key(&url("taken", total - 2)));
+        assert_derived(&taken);
     }
 
     #[test]

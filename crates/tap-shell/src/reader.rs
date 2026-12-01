@@ -300,18 +300,41 @@ function present(wrap, title, from, sheet) {
 /// for its links, or null), shared by reading mode and Copy Page as Markdown (share).
 pub(crate) const ARTICLE: &str = r#"
 function findArticle() {
-  function prose(el) {
-    var paragraphs = el.querySelectorAll('p');
-    if (paragraphs.length < 2) return 0;
-    var letters = 0;
-    for (var i = 0; i < paragraphs.length; i++) letters += (paragraphs[i].innerText || '').length;
-    if (letters < 400) return 0;
-    return letters / (1 + el.querySelectorAll('a').length * 14);
-  }
   var candidates = document.querySelectorAll('article, main, [role="main"], .post, .entry, .article, .content, #content, div, section');
+  var wanted = new Set(candidates), totals = new WeakMap();
+  // One bottom-up pass over an explicit stack: a page may nest its markup
+  // deeper than the call stack goes (a 20,000-deep span is enough to throw).
+  function frame(el, up) {
+    var tag = el.localName;
+    return {
+      el: el, up: up, child: null,
+      paragraphs: tag === 'p' ? 1 : 0,
+      letters: tag === 'p' ? (el.innerText || '').length : 0,
+      links: tag === 'a' ? 1 : 0
+    };
+  }
+  var top = document.documentElement ? frame(document.documentElement, null) : null;
+  while (top) {
+    var child = top.child ? top.child.nextElementSibling : top.el.firstElementChild;
+    if (child) {
+      top.child = child;
+      top = frame(child, top);
+      continue;
+    }
+    if (wanted.has(top.el)) totals.set(top.el, top);
+    var up = top.up;
+    if (up) {
+      up.paragraphs += top.paragraphs;
+      up.letters += top.letters;
+      up.links += top.links;
+    }
+    top = up;
+  }
   var article = null, mark = 0;
   for (var i = 0; i < candidates.length; i++) {
-    var score = prose(candidates[i]);
+    var total = totals.get(candidates[i]);
+    if (total.paragraphs < 2 || total.letters < 400) continue;
+    var score = total.letters / (1 + total.links * 14);
     if (score > mark) { mark = score; article = candidates[i]; }
   }
   return article;
@@ -1033,5 +1056,137 @@ mod tests {
             Some("#part")
         );
         assert_eq!(address("data:text/html,x", "https://ex.com/"), None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one executable end-to-end fixture
+    fn article_uses_one_bottom_up_pass_without_changing_scores() {
+        let fixture = r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+class Element {
+  constructor(tag, id, text = '') {
+    this._tag = tag;
+    this.id = id;
+    this.text = text;
+    this.children = [];
+    this.parentElement = null;
+    this.nameReads = 0;
+    this.textReads = 0;
+  }
+  get localName() { this.nameReads++; return this._tag; }
+  get innerText() { this.textReads++; return this.text; }
+  get firstElementChild() { return this.children[0] || null; }
+  get nextElementSibling() {
+    if (!this.parentElement) return null;
+    return this.parentElement.children[this.parentElement.children.indexOf(this) + 1] || null;
+  }
+  append(...children) {
+    for (const child of children) {
+      child.parentElement = this;
+      this.children.push(child);
+    }
+    return this;
+  }
+}
+const element = (tag, id, text) => new Element(tag, id, text);
+const paragraph = (id, length) => element('p', id, 'x'.repeat(length));
+const context = vm.createContext({ document: null });
+vm.runInContext(articleSource, context);
+
+function choose(root) {
+  // Candidates in document order, over a stack: the deep fixture below is
+  // deeper than the call stack.
+  const candidates = [], stack = [root];
+  while (stack.length) {
+    const el = stack.pop();
+    if (['article', 'main', 'div', 'section'].includes(el._tag)) candidates.push(el);
+    for (let i = el.children.length - 1; i >= 0; i--) stack.push(el.children[i]);
+  }
+  const document = {
+    documentElement: root,
+    reads: 0,
+    querySelectorAll(selector) {
+      this.reads++;
+      assert.equal(selector, 'article, main, [role="main"], .post, .entry, .article, .content, #content, div, section');
+      return candidates;
+    }
+  };
+  context.document = document;
+  return { article: vm.runInContext('findArticle()', context), document };
+}
+
+const linked = element('div', 'linked').append(
+  paragraph('linked-1', 200), paragraph('linked-2', 200), element('a', 'link')
+);
+const plain = element('article', 'plain').append(
+  paragraph('plain-1', 200), paragraph('plain-2', 200)
+);
+const scored = choose(element('html', 'root').append(linked, plain));
+assert.equal(scored.article.id, 'plain', 'link density and candidate order keep their scores');
+assert.equal(scored.document.reads, 1, 'candidates are collected once');
+for (const p of [linked.children[0], linked.children[1], plain.children[0], plain.children[1]]) {
+  assert.equal(p.textReads, 1, `${p.id} is measured once, not once per candidate ancestor`);
+}
+assert.equal(linked.children[2].nameReads, 1, 'the link is visited once');
+
+const inner = element('article', 'inner').append(
+  paragraph('tie-1', 200), paragraph('tie-2', 200), element('a', 'tie-link')
+);
+const outer = element('div', 'outer').append(inner);
+assert.equal(choose(element('html', 'root').append(outer)).article.id, 'outer', 'ties stay with the first candidate');
+assert.equal(inner.children[0].textReads, 1);
+assert.equal(inner.children[1].textReads, 1);
+assert.equal(inner.children[2].nameReads, 1, 'nested candidates share one link count');
+
+const tooShort = element('div', 'too-short').append(
+  paragraph('short-1', 199), paragraph('short-2', 200)
+);
+const oneParagraph = element('div', 'one-paragraph').append(paragraph('single', 400));
+assert.equal(choose(element('html', 'root').append(tooShort, oneParagraph)).article, null);
+
+// 20,000 nested spans that are not candidates, over a candidate that is
+// shallower: no stack overflow, and letters and links both climb the whole
+// way up (600 letters beat 400 only with one link each; 10 links lose).
+const depth = 20000;
+function buried(el) {
+  for (let i = 0; i < depth; i++) el = element('span', `span-${i}`).append(el);
+  return el;
+}
+const shallow = element('article', 'shallow').append(
+  paragraph('shallow-1', 200), paragraph('shallow-2', 200), element('a', 'shallow-link')
+);
+const moreProse = element('div', 'more-prose').append(
+  paragraph('more-1', 200), paragraph('more-2', 200), paragraph('more-3', 200), element('a', 'more-link')
+);
+const prose = choose(element('html', 'root').append(buried(moreProse), shallow));
+assert.equal(prose.article.id, 'more-prose', 'letters climb out of the deep markup');
+assert.equal(moreProse.children[2].textReads, 1, 'the deep paragraphs are measured once');
+assert.equal(prose.document.reads, 1);
+
+const moreLinks = element('div', 'more-links').append(
+  paragraph('links-1', 200), paragraph('links-2', 200), paragraph('links-3', 200),
+  ...Array.from({ length: 10 }, (_, i) => element('a', `link-${i}`))
+);
+const links = choose(element('html', 'root').append(buried(moreLinks), shallow));
+assert.equal(links.article.id, 'shallow', 'links climb out of the deep markup');
+assert.equal(moreLinks.children[3].nameReads, 1, 'the deep links are counted once');
+"#;
+        let script = format!(
+            "const articleSource = {};\n{fixture}",
+            serde_json::to_string(ARTICLE).unwrap()
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .expect("run the Reader JavaScript fixture");
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

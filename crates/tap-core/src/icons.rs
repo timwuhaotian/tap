@@ -264,6 +264,19 @@ impl Index {
             .map(str::to_owned)
     }
 
+    /// Whether a page other than `url` still wears this icon, in either look.
+    #[must_use]
+    pub fn used_by_another_page(&self, url: &Url, icon: &str) -> bool {
+        let site = site(url);
+        let page = page(url);
+        self.pages.iter().any(|(other_site, pages)| {
+            pages.iter().any(|(other_page, kept)| {
+                (Some(other_site) != site.as_ref() || other_page != &page)
+                    && (kept.light.as_deref() == Some(icon) || kept.dark.as_deref() == Some(icon))
+            })
+        })
+    }
+
     /// Forget what a page wore, both looks: a hard reload probes it again.
     pub fn forget(&mut self, url: &Url) {
         let Some(host) = site(url) else { return };
@@ -433,6 +446,20 @@ mod tests {
                 .as_deref(),
             Some("radarr")
         );
+    }
+
+    #[test]
+    fn an_icon_is_in_use_only_when_another_page_wears_it() {
+        let first = url("https://example.com/a");
+        let second = url("https://example.com/b");
+        let mut index = Index::default();
+        index.record(&first, "shared", false, 1.0);
+        assert!(!index.used_by_another_page(&first, "shared"));
+        index.record(&second, "shared", true, 2.0);
+        assert!(index.used_by_another_page(&first, "shared"));
+        assert!(!index.used_by_another_page(&first, "different"));
+        index.forget(&second);
+        assert!(!index.used_by_another_page(&first, "shared"));
     }
 
     #[test]

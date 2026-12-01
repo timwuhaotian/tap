@@ -696,25 +696,13 @@ fn show_page(views: &Views, view: &View) {
     views.shown.replace(view.active);
     show_own_page(views, view.page);
     show_ground(views, view, previous == view.active);
-    if previous != view.active
-        && let Some(old) = previous.and_then(web::existing)
-    {
-        old.removeFromSuperview();
-    }
+    let old = if previous == view.active {
+        None
+    } else {
+        previous.and_then(web::existing)
+    };
+    show_web(&views.stage, old, web.as_deref());
     if let Some(web) = &web {
-        // SAFETY: a plain read of a live view's superview.
-        if unsafe { web.superview() }.is_none() {
-            web.setFrame(views.stage.bounds());
-            web.setAutoresizingMask(
-                NSAutoresizingMaskOptions::ViewWidthSizable
-                    | NSAutoresizingMaskOptions::ViewHeightSizable,
-            );
-            views.stage.addSubview_positioned_relativeTo(
-                web,
-                objc2_app_kit::NSWindowOrderingMode::Below,
-                None,
-            );
-        }
         web.setHidden(view.failure.is_some());
     }
     match &view.failure {
@@ -731,6 +719,28 @@ fn show_page(views: &Views, view: &View) {
             views.trouble.setHidden(false);
         }
         None => views.trouble.setHidden(true),
+    }
+}
+
+/// Puts the selected page below the stage's other layers, removing only the page it
+/// replaced. A page landed while detached is admitted here when its tab comes forward.
+fn show_web(stage: &NSView, old: Option<Retained<WKWebView>>, web: Option<&WKWebView>) {
+    if let Some(old) = old {
+        old.removeFromSuperview();
+    }
+    let Some(web) = web else { return };
+    // SAFETY: a plain read of a live view's superview.
+    if unsafe { web.superview() }.is_none() {
+        web.setFrame(stage.bounds());
+        web.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        stage.addSubview_positioned_relativeTo(
+            web,
+            objc2_app_kit::NSWindowOrderingMode::Below,
+            None,
+        );
     }
 }
 
