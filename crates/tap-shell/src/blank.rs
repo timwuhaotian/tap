@@ -13,16 +13,25 @@
 //! only round the word; Reduce Motion (and light motion) get the word still and no
 //! fades (plan §5.1.6, `motion::reduced`).
 
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    ptr::NonNull,
+};
 
+use block2::RcBlock;
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained, runtime::NSObject, sel,
 };
+#[cfg(test)]
+use objc2_app_kit::NSColor;
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSEvent, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSApplicationDidBecomeActiveNotification, NSApplicationDidHideNotification,
+    NSApplicationDidResignActiveNotification, NSApplicationDidUnhideNotification, NSBezierPath,
+    NSEvent, NSGraphicsContext, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_core_graphics::CGContext;
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CADisplayLink;
 
 use crate::{
@@ -44,9 +53,9 @@ const TONE: [Tint; TONES] = [
 ];
 /// What a grain warms towards as it lands, under the glint and near the pointer.
 const HOT: Tint = Tint((1.0, 0.816, 0.44), (1.0, 0.965, 0.878));
-/// At rest the word moves slowly enough that every other frame of a fast display
-/// is plenty; anything livelier takes them all.
-const REST_FRAME: f64 = 1.0 / 61.0;
+/// At rest the word moves slowly enough that twenty-odd frames a second is more
+/// than enough; anything livelier takes the display's own frames.
+const REST_FRAME: f64 = 1.0 / 21.0;
 
 /// What the ground shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +123,14 @@ pub struct Ivars {
     frames: Frames,
 }
 
+thread_local! {
+    /// The one ground, so the app's leaving and returning can pause it.
+    static LIVE_BLANK: RefCell<Option<Retained<BlankView>>> = const { RefCell::new(None) };
+    /// Whether Tap is in front; frames stop while it is elsewhere or hidden.
+    static PRESENT: Cell<bool> = const { Cell::new(true) };
+    static WATCHING: Cell<bool> = const { Cell::new(false) };
+}
+
 define_class!(
     /// The ground behind a blank tab's field, and in front of a first page loading.
     #[unsafe(super(NSView, NSResponder, NSObject))]
@@ -162,10 +179,51 @@ define_class!(
         /// One frame of motion, from the display link.
         #[unsafe(method(blankFrame:))]
         fn blank_frame(&self, _link: &CADisplayLink) {
+            if !PRESENT.get() {
+                self.ivars().frames.pause();
+                return;
+            }
             self.frame_tick();
         }
     }
 );
+
+/// Where Tap is in front, the ground's frames run; where it is away or hidden,
+/// there is no one to see them, and the link stops until Tap is back.
+fn install_events() {
+    if WATCHING.replace(true) {
+        return;
+    }
+    let center = NSNotificationCenter::defaultCenter();
+    // SAFETY: AppKit's own notification names, read as the constants they are.
+    for (name, present) in unsafe {
+        [
+            (NSApplicationDidBecomeActiveNotification, true),
+            (NSApplicationDidUnhideNotification, true),
+            (NSApplicationDidResignActiveNotification, false),
+            (NSApplicationDidHideNotification, false),
+        ]
+    } {
+        let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+            PRESENT.set(present);
+            LIVE_BLANK.with_borrow(|slot| {
+                if let Some(blank) = slot {
+                    if present {
+                        blank.wake();
+                    } else {
+                        blank.ivars().frames.pause();
+                    }
+                }
+            });
+        });
+        // SAFETY: the centre keeps the observer for the app's life; the block holds
+        // no view, finding the window's ground only when the notification arrives.
+        let token = unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+        };
+        std::mem::forget(token);
+    }
+}
 
 impl BlankView {
     pub fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
@@ -189,6 +247,8 @@ impl BlankView {
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         // Its own layer, so the fade is the layer's opacity, not a redraw.
         view.setWantsLayer(true);
+        LIVE_BLANK.with_borrow_mut(|slot| *slot = Some(view.clone()));
+        install_events();
         // SAFETY: a tracking area owned by the view it tracks, for its whole visible
         // rect; the view lives for the window's life.
         let area = unsafe {
@@ -256,9 +316,17 @@ impl BlankView {
         self.setNeedsDisplay(true);
         if still {
             ivars.frames.pause();
-        } else {
+        } else if PRESENT.get() {
             ivars.frames.run(self, sel!(blankFrame:));
         }
+    }
+
+    /// Tap is back in front: the ground's frames resume if it is up and moves.
+    fn wake(&self) {
+        if self.isHidden() || self.ivars().still.get() {
+            return;
+        }
+        self.ivars().frames.run(self, sel!(blankFrame:));
     }
 
     /// Hidden, with no frames, and whole again for the next time it is shown.
@@ -356,16 +424,22 @@ impl BlankView {
 }
 
 /// A grain's colour: its tone, warmed towards white-hot by `heat`.
-fn ink(dot: &Dot, dark: bool) -> Retained<NSColor> {
+fn rgba(dot: &Dot, dark: bool) -> (f64, f64, f64) {
     let pick = |tint: Tint| if dark { tint.1 } else { tint.0 };
     let (cool, hot) = (pick(TONE[dot.tone.min(TONES - 1)]), pick(HOT));
-    let mix = |from: f64, to: f64| from + (to - from) * dot.heat;
-    NSColor::colorWithSRGBRed_green_blue_alpha(
-        mix(cool.0, hot.0),
-        mix(cool.1, hot.1),
-        mix(cool.2, hot.2),
-        dot.alpha,
-    )
+    // Heat is quantised: the word at rest has a few hundred grains, and every
+    // distinct colour is a colour the drawing engine converts and re-caches. Quartet
+    // steps across the gradient are invisible on dots this size.
+    let heat = (dot.heat * 24.0).round() / 24.0;
+    let mix = |from: f64, to: f64| from + (to - from) * heat;
+    (mix(cool.0, hot.0), mix(cool.1, hot.1), mix(cool.2, hot.2))
+}
+
+/// The same grain as an `NSColor`, for the tests' component checks.
+#[cfg(test)]
+fn ink(dot: &Dot, dark: bool) -> Retained<NSColor> {
+    let (red, green, blue) = rgba(dot, dark);
+    NSColor::colorWithSRGBRed_green_blue_alpha(red, green, blue, dot.alpha)
 }
 
 /// The ground, then the embers, the word over them, and the site's name while one
@@ -380,18 +454,29 @@ fn draw_in(view: &BlankView, dirty: NSRect) {
     let corner = origin(bounds.size);
     let mid = NSPoint::new(corner.x + WIDTH / 2.0, corner.y + HEIGHT / 2.0);
     let moment = view.moment();
+    let Some(context) = NSGraphicsContext::currentContext() else {
+        return;
+    };
+    // Filled by component, not by a colour object: at ~500 dots a frame, an
+    // `NSColor` and its `CGColor` conversion per dot were most of the ground's
+    // own work, and the pixels are the same.
+    let cg = context.CGContext();
     let paint = |dot: Dot| {
         if dot.alpha <= 0.004 {
             return;
         }
-        ink(&dot, dark).setFill();
-        NSBezierPath::fillRect(NSRect::new(
-            NSPoint::new(
-                mid.x + dot.x - dot.side / 2.0,
-                mid.y + dot.y - dot.side / 2.0,
+        let (red, green, blue) = rgba(&dot, dark);
+        CGContext::set_rgb_fill_color(Some(&cg), red, green, blue, dot.alpha);
+        CGContext::fill_rect(
+            Some(&cg),
+            NSRect::new(
+                NSPoint::new(
+                    mid.x + dot.x - dot.side / 2.0,
+                    mid.y + dot.y - dot.side / 2.0,
+                ),
+                NSSize::new(dot.side, dot.side),
             ),
-            NSSize::new(dot.side, dot.side),
-        ));
+        );
     };
     if palette::overlaps(dirty, arena(bounds.size)) {
         if !moment.still {
@@ -411,7 +496,9 @@ fn draw_in(view: &BlankView, dirty: NSRect) {
     }
     let label = ivars.label.borrow().value().clamp(0.0, 1.0);
     let host = ivars.host.borrow();
-    if label > 0.004 && !host.is_empty() {
+    // The frames at rest dirty only the word: the name's line is redrawn when it
+    // fades and when the whole ground is, not measured and laid again per frame.
+    if label > 0.004 && !host.is_empty() && palette::overlaps(dirty, label_band(bounds.size)) {
         let width = palette::text_width(&host).min(bounds.size.width - 48.0);
         let rect = NSRect::new(
             NSPoint::new(

@@ -47,7 +47,7 @@ use tap_core::{
 use crate::{
     address_bar::{self, AddressBar},
     blank::{BlankView, Ground},
-    bookmarks, cards, dialogs, downloads, findbar,
+    bookmarks, cards, dialogs, downloads, findbar, float,
     menu::{Command, Commands},
     offers::{self, Offers},
     palette, panels,
@@ -575,19 +575,7 @@ pub fn update(dirty: BrowserFields, tabs: &[(TabId, TabFields)], view: &View) {
         queue_launch_conversion();
     }
     with_views(|views| {
-        // The strip draws every tab; the bar, the window's fields and the front tab's.
-        // A background tab's progress is drawn nowhere, so it marks nothing for redraw.
-        let strip_moved = !dirty.is_empty()
-            || tabs.iter().any(|(id, fields)| {
-                Some(*id) == view.active
-                    || fields.intersects(TabFields::all() - TabFields::PROGRESS)
-            });
-        if strip_moved {
-            views.strip.setNeedsDisplay(true);
-        }
-        if !dirty.is_empty() || !active_dirty.is_empty() {
-            views.bar.setNeedsDisplay(true);
-        }
+        relay_chrome(views, dirty, tabs, active_dirty);
         views.helm[0].setEnabled(view.can_back);
         views.helm[1].setEnabled(view.can_forward);
         // The star's face: filled when the page is kept, and only there to keep
@@ -662,6 +650,50 @@ pub fn update(dirty: BrowserFields, tabs: &[(TabId, TabFields)], view: &View) {
             place_offers(views, view);
         }
     });
+    // The video out from a tab just left, its window given up with its tab, a page's
+    // home remembered as it comes into the stage: `float` asks where the tabs change
+    // instead of a timer asking every half second whether they had.
+    if dirty.intersects(BrowserFields::TABS | BrowserFields::ACTIVE) {
+        float::moved();
+    }
+}
+
+/// Each view is redrawn only for what it draws. The row owns the tabs' own marks and
+/// the field while the field stands in it; the bar owns the address in front and its
+/// load's line. A keystroke, an offer row, a load's own progress: those are other
+/// views' pixels, and marking the whole row and the whole bar for them repainted
+/// every tab on every keystroke and on every progress tick of every load (20–50 of
+/// them, and no redrawn pixel at the row).
+fn relay_chrome(
+    views: &Views,
+    dirty: BrowserFields,
+    tabs: &[(TabId, TabFields)],
+    active_dirty: TabFields,
+) {
+    let bar_up = !views.bar.isHidden();
+    let mut strip_fields = BrowserFields::TABS | BrowserFields::ACTIVE | BrowserFields::SELECTION;
+    if !bar_up {
+        strip_fields |= BrowserFields::EDITING;
+    }
+    let strip_moved = dirty.intersects(strip_fields)
+        || tabs.iter().any(|(_, fields)| {
+            fields.intersects(TabFields::TITLE | TabFields::URL | TabFields::ICON)
+        })
+        || (!bar_up && active_dirty.contains(TabFields::LOADING));
+    if strip_moved {
+        views.strip.setNeedsDisplay(true);
+    } else if !bar_up && active_dirty.intersects(TabFields::LOADING | TabFields::PROGRESS) {
+        // The load's own line, under the live tab: only its foot moved.
+        views.strip.load_changed();
+    }
+    if dirty.intersects(BrowserFields::ACTIVE | BrowserFields::EDITING)
+        || active_dirty.intersects(TabFields::URL | TabFields::SECURITY)
+    {
+        views.bar.setNeedsDisplay(true);
+    } else if active_dirty.intersects(TabFields::LOADING | TabFields::PROGRESS) {
+        // The line along the capsule's foot: only that foot moved.
+        views.bar.load_changed();
+    }
 }
 
 /// The star in the address bar: filled when the page in front is kept, and only

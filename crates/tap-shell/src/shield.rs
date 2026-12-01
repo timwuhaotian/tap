@@ -145,7 +145,7 @@ fn compile_shared(mtm: MainThreadMarker, ready: Rc<dyn Fn()>) {
 
 /// Puts the shared list on a page's controller while Shield is globally on. Site
 /// pauses stay inside that list, never in this controller-wide attachment.
-pub fn tune(controller: &WKUserContentController, _host: Option<&str>) {
+pub fn tune(controller: &WKUserContentController) {
     let (list, on) = STATE.with_borrow(|state| (state.list.clone(), state.on));
     let Some(list) = list else { return };
     // Pausing is inside the shared rules. Removing the list for this tab's host

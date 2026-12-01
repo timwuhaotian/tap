@@ -106,6 +106,8 @@ pub fn apply(mtm: MainThreadMarker) {
     // The downloads door follows a Settings move too, not only a download starting
     // or ending.
     crate::window::downloads_said();
+    // The floating video's style, re-asked once here rather than re-read on a timer.
+    crate::float::style_changed();
     let look = settings_index::text(&kept, "look");
     // SAFETY: AppKit's own appearance names.
     let name = unsafe {

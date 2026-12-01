@@ -2389,6 +2389,77 @@ JavaScriptCore/Node fixtures, and an isolated WebKit bench run: `test-agent` (18
 checks), `test-reload` and `test-fullscreen`, plus a hard reload with a paused
 YouTube subdomain. Real-site Instruments timing remains unmeasured.
 
+### The browsing measurement pass (2026-12-02)
+
+A measurement-driven pass at the user's request: everything below was chosen from
+<code>sample</code> of the release bundle (1 ms, TAP_PROBE=perf world, one local
+heavy page), not from reading alone. Workloads: 40 keys typed into the field,
+3 loads of the heavy page, 24 switches over 12 tabs, and 8 idle seconds on the blank
+ground and on a content page.
+
+| Scenario | Before | After |
+|---|---|---|
+| Typing, 40 keys | 0.60–0.70 s | 0.60–0.72 s (the same) |
+| Load x3, heavy page | 0.98 s | 0.94 s |
+| Switch x24, 12 tabs | 0.78 s | 0.71 s |
+| Idle 8 s, blank tab | 2.49–2.99 s | 1.27–1.50 s, −45–50% |
+| Idle 8 s, content tab | 0.03 s | 0.02–0.03 s |
+
+(Single runs are ±10% noise; each row is two or three runs. Nothing below changed
+what is drawn, only when it is drawn and how often.)
+
+1. **Invalidation by what each view draws.** <code>window::update</code> marked the
+   whole tab row and the whole address bar for every change: every keystroke and every
+   load-progress tick (20–50 a load) repainted all tabs and the bar. Now the row
+   redraws for the tabs' own changes, or the field while it stands in it; the bar for
+   the address and security in front, or while the field is open in it. A load's
+   progress goes through a foot-only repaint (<code>Strip::load_changed</code>,
+   <code>AddressBar::load_changed</code>): the line's own rect, the model read without
+   a string, the whole bar only before its first full draw.
+2. **The blank ground.** Most of the idle burn: the word redrawn 61 times a second,
+   ~500 dots a frame, each an <code>NSColor</code> and its <code>CGColor</code>
+   conversion. Now: rest cadence 21/s; fills go through
+   <code>CGContext::set_rgb_fill_color</code>/<code>fill_rect</code> with the heat
+   gradient quantised to 24 steps (one colour per step the engine converts and
+   caches); the site name measures only when its band is dirtied; frames pause while
+   Tap is hidden or in the background and resume when it is back.
+3. **Timers that poll what already announces itself.** <code>float.rs</code>'s
+   half-second timer became a push from <code>window::update</code> on
+   <code>TABS|ACTIVE</code> (<code>float::moved</code>) and from Settings' own apply
+   (<code>float::style_changed</code>). The sleep timer stays: its work is genuinely
+   periodic.
+4. **Every-tick allocation.** KVO callbacks return to their key by context address
+   (the watched <code>&amp;'static str</code>'s own pointer) instead of
+   <code>NSString::to_string</code>; dusk and autoscroll scripts are re-evaluated only
+   when their switch actually moved; <code>shield::tune</code> lost its unused host
+   parameter.
+5. **Disk writes off the main thread.** The icons index lives behind an
+   <code>Arc</code> in <code>tap-core</code> (<code>Index</code> is a pointer bump to
+   hand to the writer thread); page icons record and evict without walking the map to
+   JSON on the main thread. The icons folder is resolved once
+   (<code>OnceLock</code>).
+6. **Smaller hot paths.** Console entries format their line once on arrival; the
+   downloads card keeps its <code>NSDateFormatter</code> and the landing folder for a
+   showing.
+
+**What this does not claim.** The keystroke path (suggestions, text input, offers)
+was not in this pass: typing numbers did not move with a twelfth tab open, so the
+per-key cost lies outside the repaints above. The blank ground still pays the CA
+transaction machinery for presenting a live layer each frame (a
+<code>CG::DisplayList</code> replay); moving the word off layer-backed drawing is a
+larger change, left for a future pass.
+
+**Not taken this pass.** Session <code>Shape</code> cloning per switch; iframe-gated
+<code>commit</code>; ⌘T single dispatch; deferred <code>WKWebView</code> init;
+deferred history load; <code>tab_of</code> reverse maps; strip <code>look()</code>
+re-reading settings per draw; palette colour caching; <code>aim()</code> fingerprint
+early-out; icon negative caching; downloads panel partial repaint.
+
+Checked by nightly <code>cargo fmt --all --check</code>, clippy
+<code>--workspace --all-targets -D warnings</code>, **389 workspace tests**,
+<code>cargo xtask check</code>, and the release bundle re-measured with the same
+driver.
+
 ## 11. Top technical risks
 
 Each spike's result is written next to its risk.

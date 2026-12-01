@@ -42,9 +42,7 @@ use objc2_app_kit::{
     NSButton, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSFloatingWindowLevel, NSPanel,
     NSResponder, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSTimer,
-};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::WKWebView;
 use serde_json::Value;
 use tap_core::{
@@ -88,12 +86,11 @@ thread_local! {
     static HOMES: RefCell<HashMap<TabId, Home>> = RefCell::new(HashMap::new());
     static LAST_STYLE: RefCell<String> = const { RefCell::new(String::new()) };
     static TARGET: RefCell<Option<Retained<Target>>> = const { RefCell::new(None) };
-    static TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Starts the watching, once, at launch: ⇧⌘P by hand, the timer that notices a
-/// tab change, and the app's own leaving and returning.
+/// Starts the watching, once, at launch: ⇧⌘P by hand, the window's own tab changes
+/// (it asks [`moved`]), and the app's own leaving and returning.
 pub fn install(mtm: MainThreadMarker) {
     if INSTALLED.replace(true) {
         return;
@@ -102,12 +99,6 @@ pub fn install(mtm: MainThreadMarker) {
     install_app_notes();
     LAST_ACTIVE.set(rt::read(tap_core::browser::Browser::active).flatten());
     apply_style(true);
-    let block = RcBlock::new(|_timer: NonNull<NSTimer>| poll());
-    // SAFETY: a repeating timer on the main run loop, its block kept by the timer,
-    // and the timer kept here for the app's life.
-    let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.5, true, &block) };
-    timer.setTolerance(0.1);
-    TIMER.with_borrow_mut(|slot| *slot = Some(timer));
     let _ = mtm;
 }
 
@@ -159,9 +150,16 @@ fn install_app_notes() {
     }
 }
 
-/// Every half second: the style as Settings now says it, and the tab in front.
-fn poll() {
+/// Settings changed the style: pages are re-asked once, where Settings' own apply
+/// says so, rather than re-read every half second.
+pub fn style_changed() {
     apply_style(false);
+}
+
+/// The tabs changed or the tab in front did: what a timer used to poll every half
+/// second is asked when it happens instead — the window gone with its tab, the
+/// page's home remembered while it shows, the tab just left offered the video.
+pub fn moved() {
     // Its tab went: the window goes too, rather than outlive its page.
     if OUT.with_borrow(|out| {
         out.as_ref()

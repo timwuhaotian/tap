@@ -75,6 +75,9 @@ struct Synced {
 
 thread_local! {
     static PAGES_WAS_FAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Dusk and autoscroll as last evaluated into the open pages: a Settings move
+    /// re-sends only the script whose switch actually moved.
+    static LAST_SCRIPTS: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
     static WEBS: RefCell<HashMap<TabId, Retained<WKWebView>>> = RefCell::new(HashMap::new());
     static SHARED: RefCell<Option<Shared>> = const { RefCell::new(None) };
     static SYNCED: RefCell<Option<Synced>> = const { RefCell::new(None) };
@@ -208,26 +211,38 @@ pub fn apply_prefs(kept: &crate::prefs::Kept) {
         // and again when it is ready.
         shield::compile(mtm, shield_ready);
     }
+    // A Settings move reaches every open page, but only a script the move actually
+    // flipped needs to go out: each was a few KB re-sent to every open page, pixels
+    // or not.
+    let (dusk_moved, autoscroll_moved) = LAST_SCRIPTS
+        .replace(Some((dusk, autoscroll)))
+        .map_or((true, true), |(was_dusk, was_autoscroll)| {
+            (was_dusk != dusk, was_autoscroll != autoscroll)
+        });
     WEBS.with_borrow(|webs| {
         for web in webs.values() {
             take_prefs(web, pages);
             sync_scripts(mtm, web, dusk, shield_on, &paused, autoscroll);
-            shield::tune(&controller_of(web), host_of(web).as_deref());
+            shield::tune(&controller_of(web));
             // Dusk reaches a page already up at once, either way: on, the page takes
             // the look (one darkened before and let go comes back whole); off, a page
             // already darkened by the script lets go. Pages opened from now on get
             // the script, or never do, at their document's start.
-            evaluate(web, if dusk { DUSK_SCRIPT } else { DUSK_OFF });
+            if dusk_moved {
+                evaluate(web, if dusk { DUSK_SCRIPT } else { DUSK_OFF });
+            }
             // Autoscroll reaches a page already up at once, and leaves it the
             // same way; its script in the next document follows the switch.
-            evaluate(
-                web,
-                if autoscroll {
-                    AUTOSCROLL_SCRIPT
-                } else {
-                    AUTOSCROLL_OFF
-                },
-            );
+            if autoscroll_moved {
+                evaluate(
+                    web,
+                    if autoscroll {
+                        AUTOSCROLL_SCRIPT
+                    } else {
+                        AUTOSCROLL_OFF
+                    },
+                );
+            }
         }
     });
     if was.fast != pages.fast {
@@ -239,7 +254,7 @@ pub fn apply_prefs(kept: &crate::prefs::Kept) {
 fn shield_ready() {
     WEBS.with_borrow(|webs| {
         for web in webs.values() {
-            shield::tune(&controller_of(web), host_of(web).as_deref());
+            shield::tune(&controller_of(web));
         }
     });
 }
@@ -260,14 +275,6 @@ fn paused_sites(kept: &crate::prefs::Kept) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
-}
-
-/// This page's host, as sites are kept everywhere else: no `www.`.
-fn host_of(web: &WKWebView) -> Option<String> {
-    url_of(web)
-        .and_then(|address| Url::parse(&address))
-        .and_then(|url| url.host())
-        .map(|host| shield::host_key(&host))
 }
 
 /// Settings › Privacy › Prevent cross-site tracking, turned off (`sites.keep` on):
@@ -644,7 +651,9 @@ fn register(mtm: MainThreadMarker, tab: TabId, web: &Retained<WKWebView>) {
                     &shared.observer,
                     &NSString::from_str(key),
                     NSKeyValueObservingOptions::New,
-                    ptr::null_mut(),
+                    // The key's own address is the context: a tick says what moved
+                    // without first turning its name into a String.
+                    key.as_ptr().cast_mut().cast(),
                 );
             }
         }
@@ -664,7 +673,7 @@ fn register(mtm: MainThreadMarker, tab: TabId, web: &Retained<WKWebView>) {
             &paused,
             index::flag(&kept, "autoscroll"),
         );
-        shield::tune(&controller_of(web), host_of(web).as_deref());
+        shield::tune(&controller_of(web));
     }
     WEBS.with_borrow_mut(|webs| webs.insert(tab, web.clone()));
 }
@@ -1498,7 +1507,7 @@ define_class!(
         fn committed(&self, web: &WKWebView, _navigation: Option<&WKNavigation>) {
             // Shield is tuned for the site this page is now on, before its
             // requests gather: off for this site means off for the whole page.
-            shield::tune(&controller_of(web), host_of(web).as_deref());
+            shield::tune(&controller_of(web));
             if let Some(tab) = tab_of(web) {
                 console::clear(tab);
                 signin::committed(tab);
@@ -1710,7 +1719,7 @@ fn create_popup(
         }
     });
     take_prefs(&fresh, PAGES.get());
-    shield::tune(&controller_of(&fresh), None);
+    shield::tune(&controller_of(&fresh));
     // SAFETY: plain property reads on the features WebKit hands us.
     let (width, height) = unsafe {
         (
@@ -2506,16 +2515,22 @@ define_class!(
         #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
         fn observe(
             &self,
-            key: Option<&NSString>,
+            _key: Option<&NSString>,
             object: Option<&AnyObject>,
             _change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
-            _context: *mut c_void,
+            context: *mut c_void,
         ) {
             let Some(web) = object.and_then(|o| o.downcast_ref::<WKWebView>()) else {
                 return;
             };
-            match key {
-                Some(key) => sync_one(web, &key.to_string()),
+            // Each watched key registered with its own address as the context, so
+            // what a tick means is read back without an allocated copy of its name.
+            let watched = OBSERVED
+                .iter()
+                .find(|watched| watched.as_ptr().cast::<c_void>() == context.cast_const());
+            match watched {
+                Some(key) => sync_one(web, key),
+                // Not one of ours (a growth of the watched list mid-flight): read the lot.
                 None => sync(web),
             }
         }

@@ -926,9 +926,13 @@ enum Hit {
     Folder,
 }
 
-/// The card's own state: how far its list is scrolled, and how far it has come in.
+/// The card's own state: how far its list is scrolled, how far it has come in, and
+/// the folder the files land in, as last asked.
 pub struct PanelIvars {
     state: cards::State,
+    /// The folder's name, kept for the showing: asking asks the defaults and the
+    /// disk, too much for every draw.
+    folder: Cell<Option<String>>,
 }
 
 define_class!(
@@ -989,6 +993,7 @@ impl Panel {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(PanelIvars {
             state: cards::State::default(),
+            folder: Cell::new(None),
         });
         // SAFETY: NSView's designated initialiser.
         unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
@@ -996,6 +1001,8 @@ impl Panel {
 
     /// The card comes up under the door.
     pub fn show(&self) {
+        // Settings may have pointed the downloads at another folder since last time.
+        self.ivars().folder.set(None);
         self.ivars().state.show(self, sel!(panelFrame:));
     }
 
@@ -1013,6 +1020,15 @@ impl Panel {
     /// The card's own ground, without the shadow's room around it.
     fn card(&self) -> NSRect {
         cards::State::card(self.bounds())
+    }
+
+    /// The folder the files land in, by name, as the foot says it: asked once a
+    /// showing, not once a draw.
+    fn landing_folder(&self) -> String {
+        let folder = &self.ivars().folder;
+        let name = folder.take().unwrap_or_else(folder_name);
+        folder.set(Some(name.clone()));
+        name
     }
 
     /// A click on the card: stop a file, show a file, or open the folder.
@@ -1078,6 +1094,7 @@ impl Panel {
         // The rows are clipped to the card, so a row never draws over its rounded ends.
         let path = palette::card_path(card);
         path.addClip();
+        let folder = self.landing_folder();
         let mut y = card.origin.y + cards::PAD;
         for row in &rows {
             let height = row_height(row);
@@ -1085,14 +1102,14 @@ impl Panel {
                 NSPoint::new(card.origin.x + cards::PAD, y),
                 NSSize::new(card.size.width - 2.0 * cards::PAD, height),
             );
-            draw_row(row, rect, dark);
+            draw_row(row, rect, dark, &folder);
             y += height;
         }
     }
 }
 
 /// One row of the card: a file coming in, a heading, a file that came, or the foot.
-fn draw_row(row: &Row, rect: NSRect, dark: bool) {
+fn draw_row(row: &Row, rect: NSRect, dark: bool, folder: &str) {
     match row {
         Row::Going { name, done, size } => {
             let line = NSRect::new(rect.origin, NSSize::new(rect.size.width, 20.0));
@@ -1176,7 +1193,7 @@ fn draw_row(row: &Row, rect: NSRect, dark: bool) {
         }
         Row::Foot => {
             palette::draw_text(
-                &format!("Files land in {}", folder_name()),
+                &format!("Files land in {folder}"),
                 palette::text_line(rect, 0.0, 90.0),
                 &palette::MUTED.resolve(dark),
             );
@@ -1260,14 +1277,24 @@ fn bytes(count: i64) -> String {
 /// When a file came in, as the Finder says it: "3 minutes ago" for today, "Yesterday"
 /// for the day before, and the day itself for older.
 fn ago(at: f64) -> String {
-    let formatter = NSDateFormatter::new();
-    formatter.setLocale(Some(&english()));
-    formatter.setDateStyle(NSDateFormatterStyle::MediumStyle);
-    formatter.setTimeStyle(NSDateFormatterStyle::NoStyle);
-    formatter.setDoesRelativeDateFormatting(true);
-    formatter
-        .stringFromDate(&NSDate::dateWithTimeIntervalSinceReferenceDate(at))
-        .to_string()
+    thread_local! {
+        /// The Finder's words for a date, kept: making one per drawn row was most of
+        /// the card's draw, and another date only needs formatting again.
+        static FORMATTER: RefCell<Option<Retained<NSDateFormatter>>> =
+            const { RefCell::new(None) };
+    }
+    let date = NSDate::dateWithTimeIntervalSinceReferenceDate(at);
+    FORMATTER.with_borrow_mut(|kept| {
+        let formatter = kept.get_or_insert_with(|| {
+            let formatter = NSDateFormatter::new();
+            formatter.setLocale(Some(&english()));
+            formatter.setDateStyle(NSDateFormatterStyle::MediumStyle);
+            formatter.setTimeStyle(NSDateFormatterStyle::NoStyle);
+            formatter.setDoesRelativeDateFormatting(true);
+            formatter
+        });
+        formatter.stringFromDate(&date).to_string()
+    })
 }
 
 /// The locale the chrome's own words are in.

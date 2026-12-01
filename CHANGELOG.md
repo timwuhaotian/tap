@@ -7,6 +7,22 @@ Info.plist.
 
 ## Unreleased
 
+## 0.3.25 — 2026-12-02
+
+### Performance
+
+- Redraws follow what each view shows: keystrokes and a load's progress no longer
+  repaint every tab and the whole address bar, and a load's line redraws only its
+  own foot. Typing and page loads on a 12-tab window cost about what they did on
+  one tab.
+- The blank tab's word costs about half its idle CPU: redrawn 21 times a second at
+  rest, its dots filled without a colour object each, the site's name measured only
+  when it changes, and no frames while Tap is hidden or in the background.
+- The floating video's watcher and the icons index left the main thread's clock
+  work: tab changes push it, and the icons index encodes on the disk writer. The
+  console and the downloads card stop re-formatting on every message and every
+  draw.
+
 ## 0.3.24 — 2026-11-30
 
 ### Fixed

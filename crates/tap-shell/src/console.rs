@@ -39,21 +39,20 @@ const HANDLER: &str = "tapConsole";
 const KEPT: usize = 200;
 
 /// One line the page said: its level, its text, and where (a script with its line,
-/// or a frame's address when the call came from one).
+/// or a frame's address when the call came from one), formatted once as it arrives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
-    level: String,
-    text: String,
-    place: String,
+    line: String,
 }
 
 impl Entry {
-    fn line(&self) -> String {
-        if self.place.is_empty() {
-            format!("[{}] {}", self.level, self.text)
+    fn new(level: &str, text: &str, place: &str) -> Self {
+        let line = if place.is_empty() {
+            format!("[{level}] {text}")
         } else {
-            format!("[{}] {} (@{})", self.level, self.text, self.place)
-        }
+            format!("[{level}] {text} (@{place})")
+        };
+        Self { line }
     }
 }
 
@@ -168,14 +167,7 @@ fn received(message: &WKScriptMessage) {
             detailed
         }
     };
-    record(
-        tab,
-        Entry {
-            level,
-            text: text("text"),
-            place,
-        },
-    );
+    record(tab, Entry::new(&level, &text("text"), &place));
     queue_render(tab);
 }
 
@@ -237,15 +229,15 @@ fn flush_render(ticket: u64) {
 /// prints.
 #[must_use]
 pub fn text(tab: TabId) -> String {
-    let lines: Vec<String> = ENTRIES.with_borrow(|all| {
-        all.get(&tab)
-            .map(|entries| entries.iter().map(Entry::line).collect())
-            .unwrap_or_default()
+    let lines = ENTRIES.with_borrow(|all| {
+        all.get(&tab).map(|entries| {
+            let lines: Vec<&str> = entries.iter().map(|entry| entry.line.as_str()).collect();
+            lines.join("\n")
+        })
     });
-    if lines.is_empty() {
-        "(no console entries for this tab)".to_owned()
-    } else {
-        lines.join("\n")
+    match lines {
+        Some(lines) if !lines.is_empty() => lines,
+        _ => "(no console entries for this tab)".to_owned(),
     }
 }
 
@@ -382,18 +374,10 @@ mod tests {
 
     #[test]
     fn lines_carry_their_level_and_where() {
-        let plain = Entry {
-            level: "log".to_owned(),
-            text: "hello".to_owned(),
-            place: String::new(),
-        };
-        assert_eq!(plain.line(), "[log] hello");
-        let thrown = Entry {
-            level: "error".to_owned(),
-            text: "boom".to_owned(),
-            place: "https://x.example/app.js:42".to_owned(),
-        };
-        assert_eq!(thrown.line(), "[error] boom (@https://x.example/app.js:42)");
+        let plain = Entry::new("log", "hello", "");
+        assert_eq!(plain.line, "[log] hello");
+        let thrown = Entry::new("error", "boom", "https://x.example/app.js:42");
+        assert_eq!(thrown.line, "[error] boom (@https://x.example/app.js:42)");
     }
 
     #[test]
@@ -405,14 +389,7 @@ mod tests {
     fn recording_keeps_only_the_latest_two_hundred_in_order() {
         let tab = TabId(999_001);
         for n in 0..250 {
-            record(
-                tab,
-                Entry {
-                    level: "log".to_owned(),
-                    text: n.to_string(),
-                    place: String::new(),
-                },
-            );
+            record(tab, Entry::new("log", &n.to_string(), ""));
         }
         let lines = text(tab);
         assert_eq!(lines.lines().count(), KEPT);

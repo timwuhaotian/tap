@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use tap_core::{bookmarks::Bookmarks, history::History, identity, session};
+use tap_core::{bookmarks::Bookmarks, history::History, icons, identity, session};
 
 /// The store folder, made on first use.
 pub fn folder() -> &'static Path {
@@ -106,6 +106,12 @@ pub fn save_bookmarks(bookmarks: Bookmarks) {
     write_body(Body::Bookmarks(bookmarks), false);
 }
 
+/// Writes `icons/pages.json` on the writer thread, encoded there: the snapshot is a
+/// pointer bump to hand over, so the main thread never walks the map to JSON.
+pub fn save_icons(index: icons::Index) {
+    write_body(Body::Icons(index), false);
+}
+
 /// Writes any of Tap's files on the writer thread, newest winning.
 pub fn save(path: PathBuf, data: Vec<u8>) {
     write_body(Body::Bytes(path, data), false);
@@ -130,6 +136,7 @@ enum Body {
     Session(session::Shape),
     History(History, f64),
     Bookmarks(Bookmarks),
+    Icons(icons::Index),
 }
 
 impl Body {
@@ -139,6 +146,7 @@ impl Body {
             Body::Session(_) => session_file(),
             Body::History(_, _) => file("history.json"),
             Body::Bookmarks(_) => file("bookmarks.json"),
+            Body::Icons(_) => file("icons").join("pages.json"),
         }
     }
 
@@ -149,6 +157,7 @@ impl Body {
             Body::Session(shape) => shape.encode(),
             Body::History(history, now) => history.encode(now),
             Body::Bookmarks(bookmarks) => bookmarks.encode(),
+            Body::Icons(index) => index.encode(),
         }
     }
 }

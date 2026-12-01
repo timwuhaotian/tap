@@ -6,7 +6,7 @@
 //! icon before it has a page. `icons/pages.json` is Search's own index, so a Search
 //! profile's icons read as they are.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -196,44 +196,41 @@ impl Page {
 }
 
 /// Site, then page, then icon: kept the way WebKit, Firefox and Chromium keep theirs.
+/// In an `Arc`, so a snapshot to encode elsewhere crosses threads as a pointer bump.
 #[derive(Clone, Debug, Default)]
 pub struct Index {
-    pages: HashMap<String, HashMap<String, Page>>,
+    pages: Arc<HashMap<String, HashMap<String, Page>>>,
 }
 
 impl Index {
     /// `pages.json`, or `None` for a file that won't decode.
     #[must_use]
     pub fn load(data: &[u8]) -> Option<Index> {
-        serde_json::from_slice(data)
-            .ok()
-            .map(|pages| Index { pages })
+        serde_json::from_slice(data).ok().map(|pages| Index {
+            pages: Arc::new(pages),
+        })
     }
 
+    /// The same bytes as ever: the `Arc` only ever holds the map.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        serde_json::to_vec(&self.pages).unwrap_or_default()
+        serde_json::to_vec(self.pages.as_ref()).unwrap_or_default()
     }
 
     /// The page wears `icon` now. The pages seen longest ago go once there are too many.
     pub fn record(&mut self, url: &Url, icon: &str, dark: bool, now: f64) {
         let Some(site) = site(url) else { return };
-        let entry = self
-            .pages
-            .entry(site)
-            .or_default()
-            .entry(page(url))
-            .or_default();
+        let pages = Arc::make_mut(&mut self.pages);
+        let entry = pages.entry(site).or_default().entry(page(url)).or_default();
         if dark {
             entry.dark = Some(icon.to_owned());
         } else {
             entry.light = Some(icon.to_owned());
         }
         entry.seen = now;
-        let count: usize = self.pages.values().map(HashMap::len).sum();
+        let count: usize = pages.values().map(HashMap::len).sum();
         if count > MOST {
-            let mut all: Vec<(f64, String, String)> = self
-                .pages
+            let mut all: Vec<(f64, String, String)> = pages
                 .iter()
                 .flat_map(|(site, pages)| {
                     pages
@@ -243,11 +240,11 @@ impl Index {
                 .collect();
             all.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (_, site, page) in all.into_iter().take(count - MOST * 3 / 4) {
-                if let Some(pages) = self.pages.get_mut(&site) {
+                if let Some(pages) = pages.get_mut(&site) {
                     pages.remove(&page);
                 }
             }
-            self.pages.retain(|_, pages| !pages.is_empty());
+            pages.retain(|_, pages| !pages.is_empty());
         }
     }
 
@@ -281,10 +278,11 @@ impl Index {
     pub fn forget(&mut self, url: &Url) {
         let Some(host) = site(url) else { return };
         let page = page(url);
-        if let Some(pages) = self.pages.get_mut(&host) {
-            pages.remove(&page);
-            if pages.is_empty() {
-                self.pages.remove(&host);
+        let pages = Arc::make_mut(&mut self.pages);
+        if let Some(kept) = pages.get_mut(&host) {
+            kept.remove(&page);
+            if kept.is_empty() {
+                pages.remove(&host);
             }
         }
     }

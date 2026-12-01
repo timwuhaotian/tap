@@ -28,7 +28,7 @@ use objc2_foundation::{
 use objc2_quartz_core::CADisplayLink;
 use serde_json::{Value, json};
 use tap_core::{
-    browser::{Browser, TabId},
+    browser::{Browser, Tab, TabId},
     location::{self, Security},
     settings_index,
 };
@@ -384,6 +384,37 @@ impl AddressBar {
         let this = Self::alloc(mtm).set_ivars(Ivars::default());
         // SAFETY: NSView's designated initialiser.
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    /// A tick of the load in front: the line's target moved, began or ended. The
+    /// model is read without a string in sight, and the capsule's foot alone is
+    /// redrawn — its own frames move the line between reports. Only before the
+    /// bar's first full draw, where the badge and capsule look were never fixed,
+    /// is the whole bar owed one.
+    pub fn load_changed(&self) {
+        let Some((tab, loading, progress)) = rt::read(|browser| {
+            let tab = browser.active_tab();
+            (
+                tab.map(|t| t.id),
+                tab.is_some_and(Tab::loading),
+                tab.map_or(0.0, Tab::progress),
+            )
+        }) else {
+            return;
+        };
+        let wants = self
+            .ivars()
+            .line
+            .borrow_mut()
+            .update(tab, loading, progress);
+        if wants {
+            self.ivars().frames.run(self, sel!(barFrame:));
+        }
+        if self.ivars().still.get().is_none() {
+            self.setNeedsDisplay(true);
+            return;
+        }
+        self.setNeedsDisplayInRect(foot(capsule(self.bounds().size.width)));
     }
 
     /// Where the field sits while it is open in the bar: on the address's own line,

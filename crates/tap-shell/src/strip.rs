@@ -192,7 +192,12 @@ pub fn slot_rects() -> Vec<[f64; 4]> {
 fn redraw_strip() {
     LIVE_STRIP.with_borrow(|slot| {
         if let Some(strip) = slot {
-            strip.setNeedsDisplay(true);
+            // What a tab's page has been read paints inside its live pill and
+            // nowhere else, so only the pill it last drew is redrawn.
+            match strip.ivars().pill_rect.get() {
+                Some(rect) => strip.setNeedsDisplayInRect(rect),
+                None => strip.setNeedsDisplay(true),
+            }
         }
     });
 }
@@ -778,6 +783,9 @@ pub struct Ivars {
     line: RefCell<Loading>,
     /// Where it is drawn, so a frame that moves only it redraws only there.
     line_rect: Cell<Option<NSRect>>,
+    /// The live tab's pill as last drawn: what its page has been read paints inside
+    /// it, and nothing of it shows outside, so a scroll report redraws only here.
+    pill_rect: Cell<Option<NSRect>>,
     cmd_held: Cell<bool>,
     last_look: Cell<Option<Look>>,
     /// Every slot's springs.
@@ -944,6 +952,7 @@ impl Strip {
             wash: RefCell::new(Vec::new()),
             line: RefCell::new(Loading::default()),
             line_rect: Cell::new(None),
+            pill_rect: Cell::new(None),
             cmd_held: Cell::new(false),
             last_look: Cell::new(None),
             flock: RefCell::new(Flock::default()),
@@ -1515,6 +1524,34 @@ impl Strip {
         self.ivars().frames.run(self, sel!(stripFrame:));
     }
 
+    /// A tick of the load in front, while the row says where it has got to: the
+    /// line's target moved, began or ended, and only its foot redraws. The row's
+    /// slots stand as they were — a load's own progress draws no other pixel here.
+    pub fn load_changed(&self) {
+        let Some((tab, loading, progress)) = rt::read(|browser| {
+            let tab = browser.active_tab();
+            (
+                tab.map(|t| t.id),
+                tab.is_some_and(Tab::loading),
+                tab.map_or(0.0, Tab::progress),
+            )
+        }) else {
+            return;
+        };
+        let wants = self
+            .ivars()
+            .line
+            .borrow_mut()
+            .update(tab, loading, progress);
+        if wants {
+            self.animate();
+        }
+        match self.ivars().line_rect.get() {
+            Some(rect) => self.setNeedsDisplayInRect(rect),
+            None => self.setNeedsDisplay(true),
+        }
+    }
+
     fn frame_tick(&self) {
         let ivars = self.ivars();
         let dt = ivars.frames.dt();
@@ -1546,7 +1583,7 @@ impl Strip {
             Some(rect) if lining && !row && !self.carrying() => self.setNeedsDisplayInRect(rect),
             _ => self.setNeedsDisplay(true),
         }
-        if !row && !lining && !self.carrying() {
+        if !row && !lining {
             ivars.frames.pause();
             // What the gone slots said is no longer wanted.
             let flock = ivars.flock.borrow();
@@ -1901,6 +1938,7 @@ impl Strip {
             if let Some(rect) = pill {
                 live_pill(rect, dark);
             }
+            self.ivars().pill_rect.set(pill);
             self.ivars().line_rect.set(pill.map(|rect| {
                 NSRect::new(
                     NSPoint::new(rect.origin.x, rect.origin.y + rect.size.height - 5.0),

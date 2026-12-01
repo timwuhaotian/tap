@@ -13,6 +13,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     ptr,
+    sync::OnceLock,
     time::Duration,
 };
 
@@ -71,17 +72,23 @@ thread_local! {
     static KEPT: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
-fn folder() -> PathBuf {
-    let folder = store::file("icons");
-    let _ = std::fs::create_dir_all(&folder);
-    folder
+/// The icons folder, made once: `image_for` asks through it for every tab the strip
+/// draws, and remaking it each time showed up.
+fn folder() -> Option<&'static Path> {
+    static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            let folder = store::file("icons");
+            std::fs::create_dir_all(&folder).ok().map(|()| folder)
+        })
+        .as_deref()
 }
 
 fn with_index<R>(f: impl FnOnce(&mut Index) -> R) -> R {
     INDEX.with_borrow_mut(|slot| {
         let index = slot.get_or_insert_with(|| {
-            std::fs::read(folder().join("pages.json"))
-                .ok()
+            folder()
+                .and_then(|folder| std::fs::read(folder.join("pages.json")).ok())
                 .and_then(|data| Index::load(&data))
                 .unwrap_or_default()
         });
@@ -103,7 +110,7 @@ pub fn image_for(address: &str) -> Option<Retained<NSImage>> {
 
 fn image_named(name: &str) -> Option<Retained<NSImage>> {
     cached_image(name, || {
-        let path = folder().join(format!("{name}.png"));
+        let path = folder()?.join(format!("{name}.png"));
         let image = NSImage::initWithContentsOfFile(
             NSImage::alloc(),
             &NSString::from_str(&path.display().to_string()),
@@ -117,7 +124,10 @@ fn image_named(name: &str) -> Option<Retained<NSImage>> {
 
 /// A kept icon still inside its week, by the time its PNG was written.
 fn fresh(name: &str) -> bool {
-    std::fs::metadata(folder().join(format!("{name}.png")))
+    let Some(folder) = folder() else {
+        return false;
+    };
+    std::fs::metadata(folder.join(format!("{name}.png")))
         .and_then(|kept| kept.modified())
         .is_ok_and(|kept| kept.elapsed().is_ok_and(|age| age < FRESH))
 }
@@ -142,14 +152,15 @@ pub fn evict(web: &WKWebView) {
     let Some(page) = web::url_of(web).and_then(|u| Url::parse(&u)) else {
         return;
     };
-    let folder = folder();
-    let Some(data) = evict_page(&page, &folder) else {
+    let Some(index) = evict_page(&page, folder()) else {
         return;
     };
-    store::save(folder.join("pages.json"), data);
+    store::save_icons(index);
 }
 
-fn evict_page(page: &Url, folder: &Path) -> Option<Vec<u8>> {
+/// The index with the page forgotten, for the write that follows; an icon no other page
+/// wears goes with it.
+fn evict_page(page: &Url, folder: Option<&Path>) -> Option<Index> {
     let (name, shared) = with_index(|index| {
         let name = index.exact(page, false)?;
         let shared = index.used_by_another_page(page, &name);
@@ -158,14 +169,16 @@ fn evict_page(page: &Url, folder: &Path) -> Option<Vec<u8>> {
     KEPT.with_borrow_mut(|kept| kept.remove(&name));
     if !shared {
         IMAGES.with_borrow_mut(|images| images.remove(&name));
-        let _ = std::fs::remove_file(folder.join(format!("{name}.png")));
+        if let Some(folder) = folder {
+            let _ = std::fs::remove_file(folder.join(format!("{name}.png")));
+        }
     }
-    let data = with_index(|index| {
+    let index = with_index(|index| {
         index.forget(page);
-        index.encode()
+        index.clone()
     });
     BY_ADDRESS.with_borrow_mut(HashMap::clear);
-    Some(data)
+    Some(index)
 }
 
 /// A page finished loading in the tab: it is asked what it declares, and the best icon
@@ -298,19 +311,21 @@ fn keep(page: &Url, address: &str, bytes: &[u8]) -> bool {
     // The strip can draw immediately, without racing the asynchronous disk write.
     IMAGES.with_borrow_mut(|images| images.insert(name.clone(), kept));
     KEPT.with_borrow_mut(|kept| kept.insert(name.clone()));
-    store::save(folder().join(format!("{name}.png")), png);
+    if let Some(folder) = folder() {
+        store::save(folder.join(format!("{name}.png")), png);
+    }
     record(page, &name);
     true
 }
 
-/// The page wears this icon from now on: into the index (and the file behind it),
+/// The page wears this icon from now on: into the index, for the writer thread to keep,
 /// and the strip's per-address answers are stale.
 fn record(page: &Url, name: &str) {
-    let data = with_index(|index| {
+    let index = with_index(|index| {
         index.record(page, name, false, history::now());
-        index.encode()
+        index.clone()
     });
-    store::save(folder().join("pages.json"), data);
+    store::save_icons(index);
     BY_ADDRESS.with_borrow_mut(HashMap::clear);
 }
 
@@ -433,7 +448,7 @@ mod tests {
         assert!(image_for(first.as_str()).is_some());
         assert!(image_for(second.as_str()).is_some());
 
-        evict_page(&first, &folder).expect("the refreshed page had an icon");
+        evict_page(&first, Some(&folder)).expect("the refreshed page had an icon");
 
         assert_eq!(std::fs::read(&path).unwrap(), b"old icon");
         assert!(IMAGES.with_borrow(|images| images.contains_key(name)));
