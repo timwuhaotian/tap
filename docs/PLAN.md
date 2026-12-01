@@ -2458,7 +2458,12 @@ early-out; icon negative caching; downloads panel partial repaint.
 Checked by nightly <code>cargo fmt --all --check</code>, clippy
 <code>--workspace --all-targets -D warnings</code>, **389 workspace tests**,
 <code>cargo xtask check</code>, and the release bundle re-measured with the same
-driver.
+driver; in the WebKit bench the release build passes <code>test-agent</code> (18
+checks), <code>test-reload</code> and <code>test-fullscreen</code>.
+<code>test-forms</code> no longer runs on this machine's WebKit: its fixture's
+<code>Object.defineProperty(window, 'webkit')</code> on an about:blank iframe throws
+"unconfigurable property" (probed outside Tap's code paths); the forms script stays
+covered by the JSC/Node fixtures, and its WebKit harness needs its own pass.
 
 ## 11. Top technical risks
 
