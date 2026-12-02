@@ -2465,6 +2465,22 @@ checks), <code>test-reload</code> and <code>test-fullscreen</code>.
 "unconfigurable property" (probed outside Tap's code paths); the forms script stays
 covered by the JSC/Node fixtures, and its WebKit harness needs its own pass.
 
+### The keystroke layout pass (2026-12-02)
+
+A continuation of the browsing measurement pass, at the user's request, for the
+AppKit work repeated on each address-field keystroke.
+
+- <code>place_field</code>, the offers card and the grey ending submit frames and
+  autoresizing masks only when their values change. The ending keeps its last words
+  instead of setting the same label text again.
+- The search-suggestion card keeps its last words and engine label, and redraws only
+  when either changes or the card reopens; an unchanged keystroke no longer invalidates it.
+- Review rejected drawing the offers directly under <code>rt::read</code>: AppKit
+  calls stay outside the model borrow (§5.1), so that path keeps its snapshot.
+- Checked by nightly <code>cargo fmt --all --check</code>, clippy
+  <code>--workspace --all-targets -D warnings</code>, <strong>389 workspace tests</strong>,
+  and <code>cargo xtask check</code>. No new timing is claimed without a measurement.
+
 ## 11. Top technical risks
 
 Each spike's result is written next to its risk.

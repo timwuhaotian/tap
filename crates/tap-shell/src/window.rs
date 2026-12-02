@@ -161,6 +161,11 @@ struct Views {
     stopping: Cell<bool>,
     /// The window's last title, so AppKit is told only when it moves.
     title: RefCell<String>,
+    /// What the grey ending last said, so the field is set only when the line moves.
+    ending_text: RefCell<String>,
+    /// The suggestion card's words and engine label as last shown, so its card is
+    /// redrawn only when they change — an unchanged keystroke is not a repaint.
+    suggested: RefCell<(Vec<String>, String)>,
     /// Whether the star last showed a kept page, so its face is made only on change.
     starred: Cell<bool>,
     _field_delegate: Retained<FieldDelegate>,
@@ -338,6 +343,8 @@ pub fn open(mtm: MainThreadMarker, commands: &Commands) {
             shown: RefCell::new(None),
             stopping: Cell::new(true),
             title: RefCell::new(String::new()),
+            ending_text: RefCell::new(String::new()),
+            suggested: RefCell::new((Vec::new(), String::new())),
             starred: Cell::new(false),
             _field_delegate: field_delegate,
             _window_delegate: window_delegate,
@@ -828,20 +835,24 @@ fn place_field(views: &Views, view: &View, opened: bool) {
                     .map(|v| v.bounds())
                     .unwrap_or_default();
                 let size = views.plate.frame().size;
-                views.plate.setFrameOrigin(NSPoint::new(
-                    (root.size.width - size.width) / 2.0,
-                    palette::STRIP + 64.0,
-                ));
+                let origin =
+                    NSPoint::new((root.size.width - size.width) / 2.0, palette::STRIP + 64.0);
+                if views.plate.frame().origin != origin {
+                    views.plate.setFrameOrigin(origin);
+                }
                 views.plate.setHidden(false);
                 // SAFETY: a plain read of a live view's superview.
                 if unsafe { field.superview() }.as_deref() != Some(&**views.plate) {
                     field.removeFromSuperview();
                     views.plate.addSubview(field);
                 }
-                field.setFrame(NSRect::new(
+                let rect = NSRect::new(
                     NSPoint::new(36.0, 31.0),
                     NSSize::new(size.width - 72.0, 22.0),
-                ));
+                );
+                if field.frame() != rect {
+                    field.setFrame(rect);
+                }
             } else if !views.bar.isHidden() {
                 // The address bar holds the field while it is up.
                 views.plate.setHidden(true);
@@ -850,13 +861,17 @@ fn place_field(views: &Views, view: &View, opened: bool) {
                     field.removeFromSuperview();
                     views.bar.addSubview(field);
                 }
-                field.setFrame(views.bar.field_rect());
+                let rect = views.bar.field_rect();
+                if field.frame() != rect {
+                    field.setFrame(rect);
+                }
                 // The capsule stays centred as the window widens or narrows; the
                 // field rides with it instead of drifting off the drawn line.
-                field.setAutoresizingMask(
-                    NSAutoresizingMaskOptions::ViewMinXMargin
-                        | NSAutoresizingMaskOptions::ViewMaxXMargin,
-                );
+                let mask = NSAutoresizingMaskOptions::ViewMinXMargin
+                    | NSAutoresizingMaskOptions::ViewMaxXMargin;
+                if field.autoresizingMask() != mask {
+                    field.setAutoresizingMask(mask);
+                }
             } else {
                 views.plate.setHidden(true);
                 let Some(rect) = views.strip.field_rect() else {
@@ -867,10 +882,15 @@ fn place_field(views: &Views, view: &View, opened: bool) {
                     field.removeFromSuperview();
                     views.strip.addSubview(field);
                 }
-                field.setFrame(rect);
+                if field.frame() != rect {
+                    field.setFrame(rect);
+                }
                 // The live tab stays where it is as the window widens; only the
                 // air to its right grows.
-                field.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMaxXMargin);
+                let mask = NSAutoresizingMaskOptions::ViewMaxXMargin;
+                if field.autoresizingMask() != mask {
+                    field.setAutoresizingMask(mask);
+                }
             }
             if opened {
                 field.setStringValue(&NSString::from_str(&editing.typed));
@@ -924,13 +944,18 @@ fn place_offers(views: &Views, view: &View) {
     if editing.offers.is_empty() {
         views.offers.hide();
     } else {
-        views.offers.setFrame(NSRect::new(
+        let frame = NSRect::new(
             NSPoint::new(x - offers::SHADOW, top - offers::SHADOW),
             NSSize::new(
                 width + 2.0 * offers::SHADOW,
                 offers::height(editing.offers.len()),
             ),
-        ));
+        );
+        // A key that leaves the card where it was need not hand AppKit a new
+        // frame: every one it takes walks the window's whole layout tree again.
+        if views.offers.frame() != frame {
+            views.offers.setFrame(frame);
+        }
         views.offers.show(editing.picked);
     }
     place_suggest(views, view, x, top, width);
@@ -954,11 +979,19 @@ fn place_offers(views: &Views, view: &View) {
                 views.ending.removeFromSuperview();
                 holder.addSubview(&views.ending);
             }
-            views.ending.setStringValue(&NSString::from_str(ending));
-            views.ending.setFrame(NSRect::new(
+            let frame = NSRect::new(
                 NSPoint::new(field.origin.x + typed, field.origin.y),
                 NSSize::new(field.size.width - typed, field.size.height),
-            ));
+            );
+            // Only when the line itself moves: setting the same text again still
+            // measures and lies the label out.
+            if *views.ending_text.borrow() != ending {
+                views.ending.setStringValue(&NSString::from_str(ending));
+                ending.clone_into(&mut views.ending_text.borrow_mut());
+            }
+            if views.ending.frame() != frame {
+                views.ending.setFrame(frame);
+            }
             views.ending.setHidden(false);
         }
         _ => views.ending.setHidden(true),
@@ -1382,6 +1415,14 @@ fn suggest_words(editing: &Editing) -> Vec<String> {
     })
 }
 
+fn suggest_detail() -> String {
+    let engine = Engine::from_raw(&text(&Kept::new(), "search.engine")).unwrap_or_default();
+    format!(
+        "Search {}",
+        engine.name(&text(&Kept::new(), "search.custom"))
+    )
+}
+
 fn place_suggest(views: &Views, view: &View, x: f64, top: f64, width: f64) {
     let Some(editing) = view.editing.as_ref() else {
         views.suggest.setHidden(true);
@@ -1399,12 +1440,22 @@ fn place_suggest(views: &Views, view: &View, x: f64, top: f64, width: f64) {
     } else {
         top - offers::SHADOW + offers::height(editing.offers.len()) - 2.0 * offers::SHADOW
     };
-    views.suggest.setFrame(NSRect::new(
+    let frame = NSRect::new(
         NSPoint::new(x - offers::SHADOW, y),
         NSSize::new(width + 2.0 * offers::SHADOW, offers::height(words.len())),
-    ));
+    );
+    let shown = (words, suggest_detail());
+    let same = *views.suggested.borrow() == shown;
+    if views.suggest.frame() != frame {
+        views.suggest.setFrame(frame);
+    }
+    if !same {
+        shown.clone_into(&mut views.suggested.borrow_mut());
+    }
+    if !same || views.suggest.isHidden() {
+        views.suggest.setNeedsDisplay(true);
+    }
     views.suggest.setHidden(false);
-    views.suggest.setNeedsDisplay(true);
 }
 
 /// The card caught up after an answer landed, outside a model change.
@@ -1714,11 +1765,7 @@ impl Suggest {
             palette::GROUND.resolve(dark).setFill();
             palette::card_path(self.card()).fill();
         });
-        let engine = Engine::from_raw(&text(&Kept::new(), "search.engine")).unwrap_or_default();
-        let detail = format!(
-            "Search {}",
-            engine.name(&text(&Kept::new(), "search.custom"))
-        );
+        let detail = suggest_detail();
         for (row, word) in words.iter().enumerate() {
             let rect = self.row_rect(row);
             let line = palette::text_line(rect, 12.0, 12.0);

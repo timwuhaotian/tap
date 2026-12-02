@@ -32,7 +32,8 @@ with its own name and icon, and with fixes of its own.
 - **One field** for addresses and searches. It suggests your visited pages by host,
   path or query, with a grey ending after the caret when it can finish an address.
   Tab or → takes the ending; Return uses what you typed unless you pick a suggestion.
-  Pinyin and kana are left alone while an input method is composing.
+  Pinyin and kana are left alone while an input method is composing. Typing updates
+  only the layouts, completions and suggestion cards that actually changed.
 - **Tabs across the top**, with the traffic lights in the row: ⌘T, ⌘W, ⇧⌘T, ⌃Tab,
   ⌘1–⌘9, links opened behind the page with ⌘-click, and a × on tabs wide enough to
   show it. The active tab glides wider to keep its × in a crowded row, its title and

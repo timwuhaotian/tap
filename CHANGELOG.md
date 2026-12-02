@@ -7,6 +7,14 @@ Info.plist.
 
 ## Unreleased
 
+## 0.3.26 — 2026-12-02
+
+### Performance
+
+- Typing no longer reapplies unchanged field, autocomplete and suggestion layouts.
+  The grey ending is set only when its words change, and search suggestions redraw
+  only for new words, a changed engine label or a reopened card.
+
 ## 0.3.25 — 2026-12-02
 
 ### Performance
