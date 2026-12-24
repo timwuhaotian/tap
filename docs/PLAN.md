@@ -24,6 +24,18 @@ of Tap from the start:
 
 ## 2. Decisions
 
+**2026-12-24 arrow keys fill the field from the suggestions (0.3.27):** at the
+user's report that ↓ under fuzzy matching highlighted a row without putting its
+address in the field, `Browser.pick` now marks `BrowserFields::RETYPED` alongside
+`OFFERS`, and `window.rs`'s `RETYPED` pass writes `Editing.field_text()` — the
+picked row's `key`, or `typed` again once ↑ walks off the first row — selecting
+all of a picked fill (so the next key replaces it) and putting the caret at the
+end of restored text. Search does the same through `Browser.completed` and
+`Omnibox.updateNSView`. Tab's `accept_ending` is skipped while a row is picked,
+matching the grey ending label already hidden there. Tests:
+`browser::tests::walking_offers_fills_the_field_and_walking_back_restores_typed`,
+and the bench `field`/`fieldkey` path in an isolated `TAP_PROBE` world.
+
 **2026-11-20 sign-in list position and pick overwrite (0.3.15):** at the user's
 report that clicking a stored login did not replace an autofilled name, and that
 the accounts list sat away from the field it hung from. The pick went through

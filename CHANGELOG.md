@@ -7,6 +7,14 @@ Info.plist.
 
 ## Unreleased
 
+## 0.3.27 — 2026-12-24
+
+### Fixed
+
+- Walking suggestions with ↓ and ↑ now fills the highlighted match's address into
+  the address field as you move. ↑ above the first suggestion restores what you
+  typed, and the next keystroke replaces the filled address.
+
 ## 0.3.26 — 2026-12-02
 
 ### Performance

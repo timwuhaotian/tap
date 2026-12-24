@@ -60,8 +60,9 @@ bitflags! {
         const REFUSED = 1 << 4;
         /// The rows under the field, the grey ending, or the picked row.
         const OFFERS = 1 << 5;
-        /// The model rewrote the field's text itself (Tab took the ending), so the
-        /// field has to be told; what the keyboard typed the field already shows.
+        /// The model rewrote the field's text itself (Tab took the ending, or an
+        /// arrow key picked or unpicked a row), so the field has to be told; what
+        /// the keyboard typed the field already shows.
         const RETYPED = 1 << 6;
         /// The find bar opened, closed, or its count changed.
         const FIND = 1 << 7;
@@ -407,6 +408,15 @@ pub struct Editing {
     pub ending: Option<String>,
     /// The row the arrow keys have walked to.
     pub picked: Option<usize>,
+}
+
+impl Editing {
+    #[must_use]
+    pub fn field_text(&self) -> &str {
+        self.picked
+            .and_then(|i| self.offers.get(i))
+            .map_or(self.typed.as_str(), |row| row.key.as_str())
+    }
 }
 
 /// A closed tab, as ⇧⌘T brings it back: where it stood, and which close it went in.
@@ -1759,7 +1769,8 @@ impl Browser {
             (Some(0) | None, false) => None,
             (Some(row), false) => Some(row - 1),
         };
-        self.dirty.insert(BrowserFields::OFFERS);
+        self.dirty
+            .insert(BrowserFields::OFFERS | BrowserFields::RETYPED);
     }
 
     /// A row chosen by the pointer.
@@ -1772,7 +1783,7 @@ impl Browser {
 
     /// Tab takes the grey ending into the field. Answers whether there was one.
     pub fn accept_ending(&mut self) -> bool {
-        let Some(editing) = self.editing.as_ref() else {
+        let Some(editing) = self.editing.as_ref().filter(|e| e.picked.is_none()) else {
             return false;
         };
         let Some(ending) = editing.ending.clone() else {
@@ -3944,6 +3955,50 @@ mod tests {
             browser.active_tab().map(Tab::url),
             Some(offers[0].url.as_str())
         );
+    }
+
+    #[test]
+    fn walking_offers_fills_the_field_and_walking_back_restores_typed() {
+        let mut browser = visited(&[
+            ("https://docs.example.test/a", "A"),
+            ("https://docs.example.test/b", "B"),
+        ]);
+        browser.begin_editing(false);
+        browser.set_typed("docs", false);
+        browser.take_dirty();
+
+        browser.pick(true);
+        let editing = browser.editing().expect("editing");
+        assert_eq!(editing.picked, Some(0));
+        assert_eq!(editing.field_text(), editing.offers[0].key);
+        assert_ne!(editing.field_text(), editing.typed);
+        assert!(browser.take_dirty().0.contains(BrowserFields::RETYPED));
+        assert!(
+            !browser.accept_ending(),
+            "Tab does not take an ending while a row fills the field"
+        );
+
+        browser.pick(true);
+        let editing = browser.editing().expect("editing");
+        assert_eq!(editing.picked, Some(1));
+        assert_eq!(editing.field_text(), editing.offers[1].key);
+
+        browser.pick(false);
+        assert_eq!(
+            browser.editing().map(Editing::field_text),
+            Some("docs.example.test")
+        );
+        browser.pick(false);
+        assert_eq!(
+            browser.editing().map(Editing::field_text),
+            Some("docs"),
+            "up from the first row restores what was typed"
+        );
+        assert!(browser.take_dirty().0.contains(BrowserFields::RETYPED));
+
+        browser.pick(true);
+        browser.set_typed("docs/a", false);
+        assert_eq!(browser.editing().map(Editing::field_text), Some("docs/a"));
     }
 
     #[test]

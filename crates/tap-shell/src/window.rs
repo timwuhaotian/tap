@@ -638,13 +638,16 @@ pub fn update(dirty: BrowserFields, tabs: &[(TabId, TabFields)], view: &View) {
         if dirty.contains(BrowserFields::RETYPED)
             && let Some(editing) = &view.editing
         {
-            // Tab took the ending: the field shows it, the caret at its end.
-            views
-                .field
-                .setStringValue(&NSString::from_str(&editing.typed));
+            let text = editing.field_text();
+            views.field.setStringValue(&NSString::from_str(text));
             if let Some(editor) = views.field.currentEditor() {
-                let end = editing.typed.encode_utf16().count();
-                editor.setSelectedRange(objc2_foundation::NSRange::new(end, 0));
+                let end = text.encode_utf16().count();
+                let range = if editing.picked.is_some() {
+                    objc2_foundation::NSRange::new(0, end)
+                } else {
+                    objc2_foundation::NSRange::new(end, 0)
+                };
+                editor.setSelectedRange(range);
             }
         }
         if dirty.intersects(
