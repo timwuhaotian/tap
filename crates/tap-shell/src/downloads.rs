@@ -1209,7 +1209,11 @@ fn draw_row(row: &Row, rect: NSRect, dark: bool, folder: &str) {
 /// How far a running file has come, as a share of what is coming.
 fn fraction_of(done: i64, size: i64) -> Option<f64> {
     #[allow(clippy::cast_precision_loss)] // bytes
-    (size > 0).then(|| done as f64 / size as f64)
+    if size > 0 {
+        Some(done as f64 / size as f64)
+    } else {
+        None
+    }
 }
 
 /// The bar under a running file's name: how far it has come.

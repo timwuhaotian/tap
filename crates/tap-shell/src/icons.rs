@@ -13,19 +13,25 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     ptr,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 
-use block2::RcBlock;
-use objc2::{AllocAnyThread, rc::Retained};
+use block2::DynBlock;
+use objc2::{
+    AllocAnyThread, DefinedClass, define_class,
+    rc::Retained,
+    runtime::{NSObject, NSObjectProtocol, ProtocolObject},
+};
 use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSCompositingOperation, NSDeviceRGBColorSpace,
     NSGraphicsContext, NSImage,
 };
 use objc2_foundation::{
     NSData, NSDictionary, NSError, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest,
-    NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
+    NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionDataDelegate,
+    NSURLSessionDataTask, NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
+    NSURLSessionTaskDelegate,
 };
 use objc2_web_kit::WKWebView;
 use tap_core::{
@@ -231,54 +237,131 @@ fn try_next(tab: TabId, page: Url, candidates: Vec<String>, at: usize) {
     let Some(url) = NSURL::URLWithString(&NSString::from_str(&address)) else {
         return try_next(tab, page, candidates, at + 1);
     };
-    let block = RcBlock::new(
-        move |data: *mut NSData, response: *mut NSURLResponse, _error: *mut NSError| {
-            // SAFETY: the session hands valid objects or null, for the call's length.
-            let bytes = unsafe { data.as_ref() }
-                .map(NSData::to_vec)
-                .unwrap_or_default();
-            // SAFETY: as above, for the response.
-            let mime = unsafe { response.as_ref() }
-                .and_then(NSURLResponse::MIMEType)
-                .map(|mime| mime.to_string());
-            let (page, candidates, address) = (page.clone(), candidates.clone(), address.clone());
-            // Back on the main thread, where images and the model live.
-            dispatch2::DispatchQueue::main().exec_async(move || {
-                if keep(&page, &address, &bytes) {
+    fetch_bytes(&url, move |bytes, mime| {
+        // Back on the main thread, where images and the model live.
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            if keep(&page, &address, &bytes) {
+                rt::dispatch(move |browser| browser.icon_arrived(tab));
+                return;
+            }
+            // No raster in it, but an SVG by its mime or its first bytes:
+            // drawn in the isolated view, kept the same way (Search's
+            // `SVGIcons`). Anything else moves on to the next candidate.
+            if !svg::looks_like_svg(&bytes, mime.as_deref()) {
+                try_next(tab, page, candidates, at + 1);
+                return;
+            }
+            svg::draw(bytes, move |png| {
+                if png.as_deref().is_some_and(|png| keep(&page, &address, png)) {
                     rt::dispatch(move |browser| browser.icon_arrived(tab));
-                    return;
-                }
-                // No raster in it, but an SVG by its mime or its first bytes:
-                // drawn in the isolated view, kept the same way (Search's
-                // `SVGIcons`). Anything else moves on to the next candidate.
-                if !svg::looks_like_svg(&bytes, mime.as_deref()) {
+                } else {
                     try_next(tab, page, candidates, at + 1);
-                    return;
                 }
-                // The outer block may run again, so the drawing takes its own.
-                let (page, candidates, address) =
-                    (page.clone(), candidates.clone(), address.clone());
-                svg::draw(bytes, move |png| {
-                    if png.as_deref().is_some_and(|png| keep(&page, &address, png)) {
-                        rt::dispatch(move |browser| browser.icon_arrived(tab));
-                    } else {
-                        try_next(tab, page, candidates, at + 1);
-                    }
-                });
             });
-        },
-    );
+        });
+    });
+}
+
+struct IconBody {
+    bytes: Vec<u8>,
+    done: Box<dyn FnOnce(Vec<u8>, Option<String>) + Send>,
+}
+
+type Transfer = Mutex<Option<IconBody>>;
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = AllocAnyThread]
+    #[name = "TapIconDelegate"]
+    #[ivars = Transfer]
+    struct IconDelegate;
+
+    unsafe impl NSObjectProtocol for IconDelegate {}
+    unsafe impl NSURLSessionDelegate for IconDelegate {}
+
+    unsafe impl NSURLSessionTaskDelegate for IconDelegate {
+        #[unsafe(method(URLSession:task:didCompleteWithError:))]
+        fn finished(
+            &self,
+            _session: &NSURLSession,
+            task: &NSURLSessionTask,
+            error: Option<&NSError>,
+        ) {
+            let transfer = self
+                .ivars()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let Some(body) = transfer else { return };
+            if error.is_some() {
+                (body.done)(Vec::new(), None);
+                return;
+            }
+            let mime = task
+                .response()
+                .and_then(|r| r.MIMEType())
+                .map(|m| m.to_string());
+            (body.done)(body.bytes, mime);
+        }
+    }
+
+    unsafe impl NSURLSessionDataDelegate for IconDelegate {
+        #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
+        fn response(
+            &self,
+            _session: &NSURLSession,
+            _task: &NSURLSessionDataTask,
+            response: &NSURLResponse,
+            handler: &DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
+        ) {
+            let too_large =
+                usize::try_from(response.expectedContentLength()).is_ok_and(|len| len > LARGEST);
+            handler.call((if too_large {
+                NSURLSessionResponseDisposition::Cancel
+            } else {
+                NSURLSessionResponseDisposition::Allow
+            },));
+        }
+
+        #[unsafe(method(URLSession:dataTask:didReceiveData:))]
+        fn received(&self, _session: &NSURLSession, task: &NSURLSessionDataTask, data: &NSData) {
+            let mut transfer = self
+                .ivars()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(body) = transfer.as_mut() else {
+                return;
+            };
+            if data.len() > LARGEST - body.bytes.len() {
+                let failed = transfer.take();
+                drop(transfer);
+                task.cancel();
+                if let Some(body) = failed {
+                    (body.done)(Vec::new(), None);
+                }
+            } else if body.bytes.is_empty() {
+                body.bytes = data.to_vec();
+            } else {
+                body.bytes.extend(data.to_vec());
+            }
+        }
+    }
+);
+
+fn fetch_bytes(url: &NSURL, done: impl FnOnce(Vec<u8>, Option<String>) + Send + 'static) {
+    let delegate = crate::session_delegate::<IconDelegate>(Mutex::new(Some(IconBody {
+        bytes: Vec::new(),
+        done: Box::new(done),
+    })));
     // Straight from the origin, cache left out: a re-asked icon is the site's now,
     // not what a shared session cache kept for it.
     let request = NSURLRequest::requestWithURL_cachePolicy_timeoutInterval(
-        &url,
+        url,
         NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData,
         30.0,
     );
-    // SAFETY: a valid request and a block that outlives the request.
-    let task = unsafe {
-        NSURLSession::sharedSession().dataTaskWithRequest_completionHandler(&request, &block)
-    };
+    let task = NSURLSession::sharedSession().dataTaskWithRequest(&request);
+    task.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     task.resume();
 }
 
@@ -392,6 +475,59 @@ fn square_rep(image: &NSImage) -> Option<Retained<NSBitmapImageRep>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn receive(header: &str, body: &[u8]) -> (Vec<u8>, Option<String>) {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::mpsc,
+        };
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/icon.png", server.local_addr().unwrap());
+        let url = NSURL::URLWithString(&NSString::from_str(&url)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        fetch_bytes(&url, move |bytes, mime| {
+            let _ = tx.send((bytes, mime));
+        });
+        let (mut stream, _) = server.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nConnection: close\r\n{header}\r\n\r\n"
+        )
+        .unwrap();
+        stream.write_all(body).unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the server is still connected")
+    }
+
+    #[test]
+    fn rejects_oversize_icons_before_receiving_the_full_body() {
+        assert_eq!(
+            receive("Content-Length: 1000001", &[1; 4096]),
+            (vec![], None)
+        );
+    }
+
+    #[test]
+    fn rejects_chunked_icons_before_the_end_of_the_stream() {
+        let mut body = b"f4240\r\n".to_vec();
+        body.resize(body.len() + LARGEST, 1);
+        body.extend_from_slice(b"\r\n1\r\nx\r\n");
+        assert_eq!(receive("Transfer-Encoding: chunked", &body), (vec![], None));
+    }
+
+    #[test]
+    fn accepts_icons_at_the_limit() {
+        let body = vec![1; LARGEST];
+        let (bytes, mime) = receive("Content-Length: 1000000", &body);
+        assert!(bytes == body);
+        assert_eq!(mime.as_deref(), Some("image/png"));
+    }
 
     fn image_with_alpha(alpha: u8) -> Retained<NSImage> {
         // SAFETY: AppKit allocates the bitmap's planes with the stated dimensions.

@@ -39,7 +39,9 @@ pub fn url(typed: &str) -> Option<Url> {
     }
 
     // Written with a scheme, it is taken at its word.
-    if let Some(split) = text.find("://") {
+    if let Some(split) = text.find([':', '/', '?', '#'])
+        && text[split..].starts_with("://")
+    {
         let scheme = text[..split].to_lowercase();
         if !OURS.contains(&scheme.as_str()) {
             return None;
@@ -237,6 +239,24 @@ mod tests {
         for (typed, wanted) in cases {
             assert_eq!(url(typed).as_ref().map(Url::as_str), wanted, "{typed}");
         }
+    }
+
+    #[test]
+    fn only_the_leading_scheme_controls_navigation() {
+        for typed in [
+            "example.com/login?next=https://example.org/",
+            "example.com/https://example.org/",
+            "example.com?next=https://example.org/",
+            "example.com#https://example.org/",
+        ] {
+            assert_eq!(
+                url(typed).expect(typed).as_str(),
+                format!("https://{typed}")
+            );
+        }
+        let data = "data:,https://example.org/";
+        assert_eq!(url(data).as_ref().map(Url::as_str), Some(data));
+        assert_eq!(url("com.example://example.org/"), None);
     }
 
     /// Search's `AddressTests.testAddressesAndSearchPhrasesKeepTheirMeaning`.

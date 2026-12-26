@@ -7,6 +7,28 @@ Info.plist.
 
 ## Unreleased
 
+## 0.3.28 — 2026-12-26
+
+### Fixed
+
+- A rich-text draft keeps its tab from sleeping or closing automatically even
+  after you click out of the editor.
+- Addresses with another URL in the path, query or fragment now open as pages
+  instead of searches. Tap looks for a scheme only at the start of the address.
+- Closing a group that contains every tab leaves the window open on a new tab
+  without waking the tabs in the group.
+- Tap cancels a site icon download as soon as the server reports a size over
+  1,000,000 bytes or the incoming data exceeds that limit.
+- The import preview and the import itself now use the same Chromium profile
+  folder, even if you switch profiles in the other browser between the two.
+
+### Performance
+
+- Tap checks for duplicate URLs faster when merging bookmarks and keeps them
+  in the same order. In a local debug build, merging 8,000 incoming bookmarks
+  with 8,000 existing ones (50% overlap) took a median of 31 ms, down from
+  398 ms. These times cover the merge alone, not the whole import.
+
 ## 0.3.27 — 2026-12-24
 
 ### Fixed

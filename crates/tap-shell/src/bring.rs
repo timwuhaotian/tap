@@ -403,7 +403,21 @@ const CARD: f64 = WIDTH - 2.0 * INSET;
 
 /// The profile to read for `source`: the one chosen, or the one used last.
 fn chosen_of(sheet: &Sheet, source: Source) -> Option<String> {
-    sheet.chosen.get(source.name()).cloned()
+    let name = source.name();
+    profile_folder(
+        sheet.profiles.get(name),
+        sheet.chosen.get(name).map(String::as_str),
+    )
+    .map(str::to_owned)
+}
+
+fn profile_folder<'a>(profiles: Option<&'a Profiles>, chosen: Option<&'a str>) -> Option<&'a str> {
+    chosen.or_else(|| {
+        let (list, usual) = profiles?;
+        usual
+            .as_deref()
+            .or_else(|| list.first().map(|p| p.folder.as_str()))
+    })
 }
 
 fn key(source: Source, chosen: Option<&str>) -> String {
@@ -1017,12 +1031,7 @@ fn options(mtm: MainThreadMarker, sheet: &Sheet, source: Source, top: f64) -> f6
     {
         let popup =
             NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
-        let current = sheet
-            .chosen
-            .get(name)
-            .cloned()
-            .or_else(|| usual.clone())
-            .unwrap_or_default();
+        let current = chosen_of(sheet, source).unwrap_or_default();
         let mut selected = 0;
         for (index, profile) in list.iter().enumerate() {
             let title = if Some(&profile.folder) == usual.as_ref() {
@@ -1040,7 +1049,7 @@ fn options(mtm: MainThreadMarker, sheet: &Sheet, source: Source, top: f64) -> f6
         }
         popup.addItemWithTitle(&NSString::from_str("All profiles"));
         let all = popup.numberOfItems() - 1;
-        popup.selectItemAtIndex(if current.is_empty() && sheet.chosen.contains_key(name) {
+        popup.selectItemAtIndex(if current.is_empty() {
             all
         } else {
             selected.try_into().unwrap_or(0)
@@ -1383,4 +1392,45 @@ pub fn bench_bring(name: &str) {
 /// For the bench: the sheet closed.
 pub fn bench_close() {
     close();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pick, chromium::Profile, pick_of, profile_folder};
+
+    #[test]
+    fn chrome_import_uses_the_folder_shown_at_discovery() {
+        let profiles = (
+            vec![
+                Profile {
+                    folder: "Default".into(),
+                    name: "Home".into(),
+                },
+                Profile {
+                    folder: "Profile 1".into(),
+                    name: "Work".into(),
+                },
+            ],
+            Some("Profile 1".into()),
+        );
+        let pick = |chosen| pick_of(profile_folder(Some(&profiles), chosen));
+        assert_eq!(pick(None), Pick::One("Profile 1"));
+        assert_eq!(pick(Some("Default")), Pick::One("Default"));
+        assert_eq!(pick(Some("")), Pick::All);
+    }
+
+    #[test]
+    fn the_only_profile_stays_selected_if_another_appears() {
+        let profiles = (
+            vec![Profile {
+                folder: "Default".into(),
+                name: "Home".into(),
+            }],
+            Some("Default".into()),
+        );
+        assert_eq!(
+            pick_of(profile_folder(Some(&profiles), None)),
+            Pick::One("Default")
+        );
+    }
 }

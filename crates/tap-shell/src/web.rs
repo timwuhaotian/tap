@@ -733,6 +733,7 @@ fn sync_scripts(
         if autoscroll {
             controller.addUserScript(&user_script(mtm, AUTOSCROLL_SCRIPT, false, false));
         }
+        controller.addUserScript(&user_script(mtm, sleep::TRACK_EDITS, true, true));
         // What a right-click was on, for Copy Element Details: Tap's world, main frame.
         controller.addUserScript(&user_script(mtm, inspect::RECORDER, false, true));
         // What introduces every frame to the agent verbs: Tap's world, every frame.

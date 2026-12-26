@@ -141,6 +141,10 @@ fn playing(web: &WKWebView) -> bool {
     }
 }
 
+pub(crate) const TRACK_EDITS: &str = r#"document.addEventListener("input", event => {
+  if (event.isTrusted && event.target.isContentEditable) event.target.__tapEdited = true;
+}, true);"#;
+
 /// Whether a field holds something typed and not sent. Interim: Search asks its form
 /// script, which comes with M5.
 const UNSAVED: &str = r#"(() => {
@@ -150,8 +154,9 @@ const UNSAVED: &str = r#"(() => {
     return !skipped.includes((field.type || "text").toLowerCase()) && field.value !== field.defaultValue;
   };
   if ([...document.querySelectorAll("input, textarea")].some(edited)) return true;
-  const active = document.activeElement;
-  return !!(active && active.isContentEditable && active.textContent.trim());
+  const hasText = field => field?.isContentEditable && field.textContent.trim();
+  if (hasText(document.activeElement)) return true;
+  return [...document.querySelectorAll("[contenteditable]")].some(field => field.__tapEdited && hasText(field));
 })()"#;
 
 /// Only an explicit false is a clean answer. A query error, a dead cross-origin
@@ -293,7 +298,53 @@ pub fn take_memory(tab: TabId) -> Option<Retained<AnyObject>> {
 mod tests {
     use serde_json::Value;
 
-    use super::{UnsavedAnswers, confirmed_clean};
+    use super::{TRACK_EDITS, UNSAVED, UnsavedAnswers, confirmed_clean};
+
+    #[test]
+    fn contenteditable_draft_survives_blur_until_cleared_or_removed() {
+        let script = [
+            r"
+const assert = require('node:assert/strict');
+const listeners = {};
+const editor = { isContentEditable: true, isConnected: true, textContent: 'Prefilled' };
+const document = {
+  activeElement: null,
+  addEventListener(type, fn) { listeners[type] = fn; },
+  querySelectorAll(selector) {
+    return editor.isConnected && selector.includes('[contenteditable]') ? [editor] : [];
+  },
+};
+",
+            TRACK_EDITS,
+            "const unsaved = () => ",
+            UNSAVED,
+            r";
+listeners.input({ target: editor, isTrusted: false });
+assert.equal(unsaved(), false, 'prefilled content is not a draft');
+document.activeElement = editor;
+editor.textContent = 'My draft';
+assert.equal(unsaved(), true, 'focused editor without a recorded input');
+listeners.input({ target: editor, isTrusted: true });
+document.activeElement = null;
+assert.equal(unsaved(), true, 'blur lost the draft');
+editor.isConnected = false;
+assert.equal(unsaved(), false, 'removed editor');
+editor.isConnected = true;
+editor.textContent = '  ';
+assert.equal(unsaved(), false, 'cleared editor');
+",
+        ]
+        .concat();
+        let output = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+            .expect("run the sleep JavaScript fixture");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn unsaved_is_clean_only_on_an_explicit_false() {

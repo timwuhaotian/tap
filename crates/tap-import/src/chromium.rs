@@ -825,7 +825,7 @@ fn logins(path: &Path) -> rusqlite::Result<Vec<Row>> {
             never: row.get::<_, Option<i64>>(3)?.unwrap_or_default() != 0,
             // Microseconds since 1601, Chromium's idea of a date.
             #[allow(clippy::cast_precision_loss)] // microseconds: exact to well past 2200
-            used: (stamp > 0).then(|| stamp as f64 / 1_000_000.0 - CHROMIUM_EPOCH),
+            used: (stamp > 0).then_some(stamp as f64 / 1_000_000.0 - CHROMIUM_EPOCH),
         })
     })?;
     Ok(rows.filter_map(Result::ok).collect())

@@ -24,6 +24,15 @@ of Tap from the start:
 
 ## 2. Decisions
 
+**2026-12-26 browsing and import fixes:** Keep edited rich text protected after
+blur, and resolve schemes only at the start of the address. Closing a group that
+contains every tab selects a new tab before closing its members. Icon requests stop at an oversized
+response or when streamed bytes exceed 1,000,000. The import sheet uses the same
+Chromium folder for preview and import. Bookmark URL membership uses a hash set;
+the tree still determines order. With 8,000 existing and 8,000 incoming bookmarks
+(50% overlap), local debug `merge_bookmarks` median fell from 397.80 ms (3 runs)
+to 31.45 ms (9 runs); this measures the merge, not the entire import.
+
 **2026-12-24 arrow keys fill the field from the suggestions (0.3.27):** at the
 user's report that ↓ under fuzzy matching highlighted a row without putting its
 address in the field, `Browser.pick` now marks `BrowserFields::RETYPED` alongside

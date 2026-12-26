@@ -1566,7 +1566,7 @@ fn start_suggest_fetch(url: &str, asked: &str, round: u64) {
     };
     let session = SUGGEST.with_borrow_mut(|state| {
         if state.session.is_none() {
-            let delegate = SuggestDelegate::new();
+            let delegate = crate::session_delegate::<SuggestDelegate>(());
             let configuration = NSURLSessionConfiguration::ephemeralSessionConfiguration();
             // SAFETY: AppKit's own cookie policy constant, read as the value it is.
             configuration
@@ -1818,14 +1818,6 @@ define_class!(
         }
     }
 );
-
-impl SuggestDelegate {
-    fn new() -> Retained<Self> {
-        let this = Self::alloc().set_ivars(());
-        // SAFETY: NSObject's designated initialiser.
-        unsafe { msg_send![super(this), init] }
-    }
-}
 
 fn view_has_field(views: &Views) -> bool {
     // SAFETY: a plain read of a live view's superview.

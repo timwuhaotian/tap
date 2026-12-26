@@ -52,9 +52,22 @@ mod web;
 mod window;
 mod wordmark;
 
-use objc2::{MainThreadMarker, runtime::ProtocolObject};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, msg_send,
+    rc::Retained,
+    runtime::{NSObject, ProtocolObject},
+};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use tap_core::browser::{Browser, Tab};
+
+fn session_delegate<D>(ivars: D::Ivars) -> Retained<D>
+where
+    D: DefinedClass<Super = NSObject> + AllocAnyThread + objc2_foundation::NSURLSessionTaskDelegate,
+{
+    let this = D::alloc().set_ivars(ivars);
+    // SAFETY: NSObject's designated initialiser.
+    unsafe { msg_send![super(this), init] }
+}
 
 /// Runs Tap until it quits.
 pub fn run() {

@@ -13,7 +13,7 @@
 //! a cap on its size, so neither a `../` name nor a zip bomb can reach anything.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::{Cursor, Read, Write},
 };
 
@@ -384,7 +384,7 @@ pub fn merge_bookmarks(kept: Option<&[u8]>, incoming: Vec<Value>) -> (Vec<u8>, u
     let mut list: Vec<Value> = kept
         .and_then(|data| serde_json::from_slice(data).ok())
         .unwrap_or_default();
-    let mut urls = Vec::new();
+    let mut urls = HashSet::new();
     let mut ids = Vec::new();
     for node in &list {
         walk(node, &mut urls, &mut ids);
@@ -434,7 +434,7 @@ fn merge_node(
     list: &mut Vec<Value>,
     parent: &[usize],
     mut node: Value,
-    urls: &mut Vec<String>,
+    urls: &mut HashSet<String>,
     ids: &mut Vec<String>,
     added: &mut usize,
     already: &mut usize,
@@ -442,10 +442,7 @@ fn merge_node(
     let url = node.get("url").and_then(Value::as_str).map(str::to_owned);
     let id = node.get("id").and_then(Value::as_str).map(str::to_owned);
     if let Some(url) = url {
-        if urls.contains(&url) {
-            *already += 1;
-        } else {
-            urls.push(url);
+        if urls.insert(url) {
             if let Some(id) = id {
                 ids.push(id);
             }
@@ -453,6 +450,8 @@ fn merge_node(
             if let Some(target) = children_at(list, parent) {
                 target.push(node);
             }
+        } else {
+            *already += 1;
         }
         return;
     }
@@ -500,12 +499,12 @@ fn merge_node(
     }
 }
 
-fn walk(node: &Value, urls: &mut Vec<String>, ids: &mut Vec<String>) {
+fn walk(node: &Value, urls: &mut impl Extend<String>, ids: &mut Vec<String>) {
     if let Some(id) = node.get("id").and_then(Value::as_str) {
         ids.push(id.to_owned());
     }
     if let Some(url) = node.get("url").and_then(Value::as_str) {
-        urls.push(url.to_owned());
+        urls.extend([url.to_owned()]);
     }
     if let Some(Value::Array(children)) = node.get("children") {
         for child in children {
@@ -746,6 +745,38 @@ mod tests {
         let (again, added, already) = merge_bookmarks(Some(&merged), read(second));
         assert_eq!((added, already), (0, 4));
         assert_eq!(again, merged);
+    }
+
+    #[test]
+    fn bookmarks_keep_first_seen_order_and_count_every_repeat() {
+        use serde_json::json;
+
+        let kept = br#"[{"id":"1","url":"https://a/"}]"#;
+        let incoming = Incoming {
+            bookmarks: vec![
+                json!({"id": "1", "children": [{"url": "https://z/"}, {"url": "https://z/"}]}),
+                json!({"url": "https://z/", "title": "First"}),
+                json!({"url": "https://a/"}),
+                json!({"url": "https://b/"}),
+                json!({"url": "https://z/", "title": "Last"}),
+            ],
+            ..Incoming::default()
+        };
+        assert_eq!(incoming.bookmark_count(), 6);
+        let (merged, added, already) = merge_bookmarks(Some(kept), incoming.bookmarks.clone());
+        assert_eq!((added, already), (2, 4));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&merged).unwrap(),
+            json!([
+                {"id": "1", "url": "https://a/"},
+                {"url": "https://z/", "title": "First"},
+                {"url": "https://b/"}
+            ])
+        );
+        assert_eq!(
+            merge_bookmarks(Some(&merged), incoming.bookmarks),
+            (merged, 0, 6)
+        );
     }
 
     #[test]

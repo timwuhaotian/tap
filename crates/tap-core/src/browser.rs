@@ -1161,7 +1161,10 @@ impl Browser {
             return;
         };
         let ids: Vec<TabId> = going.iter().map(|i| self.tabs[*i].id).collect();
-        if self.active.is_some_and(|active| ids.contains(&active))
+        if ids.len() == self.tabs.len() {
+            self.open(None, true, None);
+            self.begin_editing(false);
+        } else if self.active.is_some_and(|active| ids.contains(&active))
             && let Some(outside) = self
                 .tabs
                 .get(last + 1)
@@ -3341,6 +3344,40 @@ mod tests {
             before,
             "nowhere to go: nothing moves"
         );
+    }
+
+    #[test]
+    fn closing_the_only_group_keeps_the_window_without_waking_its_tabs() {
+        let mut browser = Browser::new();
+        browser.behaviour.lazy = true;
+        let blank = browser.active().expect("a new tab");
+        browser.add_group(blank);
+        browser.open(Some(&url("https://a.com")), false, Some(blank));
+        browser.open(Some(&url("https://b.com")), false, Some(blank));
+        browser.open(Some(&url("https://c.com")), true, Some(blank));
+        browser.take_effects();
+
+        browser.close_group(0);
+        let effects = browser.take_effects();
+        assert!(
+            !effects.iter().any(|e| matches!(
+                e,
+                Effect::Load { .. } | Effect::Reload(_) | Effect::CloseWindow
+            )),
+            "{effects:?}"
+        );
+        assert_eq!(browser.groups(), []);
+        assert_eq!(urls(&browser), [""]);
+        assert!(browser.active_tab().is_some_and(Tab::is_blank));
+        assert!(browser.editing().is_some());
+
+        browser.reopen();
+        assert_eq!(
+            urls(&browser),
+            ["https://a.com", "https://b.com", "https://c.com"]
+        );
+        assert_eq!(browser.groups().len(), 1);
+        assert!(!browser.can_reopen());
     }
 
     #[test]

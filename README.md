@@ -79,8 +79,9 @@ with its own name and icon, and with fixes of its own.
   120 Hz pages, middle-button scrolling and the tab bar's icons, reading progress
   and ⌘ numbers are all in there too.
 - **Bring things over**: Settings › General › Bring Over imports passwords, bookmarks,
-  history and open tabs from Chrome on this Mac. macOS asks for Chrome's keychain key
-  to import passwords. Safari requires an exported browsing-data ZIP; Tap imports its
+  history and open tabs from Chrome on this Mac. Tap imports from the same Chromium
+  profile you previewed. macOS asks for Chrome's keychain key to import passwords.
+  Safari requires an exported browsing-data ZIP; Tap imports its
   supported passwords, bookmarks and history, but not open tabs. Safari exports may
   contain passwords in plain text: delete the file when you no longer need it. File…
   also takes a passwords CSV or a Tap profile backup.
@@ -102,7 +103,8 @@ with its own name and icon, and with fixes of its own.
 - **Tabs come back** where you left them, and cost nothing until you look at them.
 - **Tabs you aren't using sleep** after half an hour and give their memory back; they
   wake on the same page, with Back and the scroll position. Never a tab playing sound,
-  on a call, downloading or holding something you typed. Every frame is checked, and a
+  on a call, downloading or holding something you typed. A rich-text draft keeps the
+  tab awake even after you click outside the editor. Every frame is checked, and a
   failed check keeps the tab awake.
 - **Find on page** (⌘F) with a live "3 of 17", Match Case and Whole Words. Moving
   between matches updates only the current highlight.
