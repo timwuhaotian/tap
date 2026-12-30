@@ -46,7 +46,9 @@ with its own name and icon, and with fixes of its own.
 - **An address bar** under the tabs, with back, forward and reload on its left: the
   page's address, a lock or a "Not secure" warning, the certificate a click away, and
   the load's progress as a line that glides forward and fades once the page is in.
-  Settings can hide it. ⇧⌘R hard-reloads the page after clearing the cache.
+  Hold Back or Forward (or right-click it) for the pages that way, nearest first, and
+  pick one to go straight there. Settings can hide it. ⇧⌘R hard-reloads the page
+  after clearing the cache.
 - **Shield blocks ads and trackers per site**: pausing it on one site or YouTube
   subdomain leaves other open pages protected. Dusk turns off completely when disabled;
   turning middle-button autoscroll off stops the active scroll.

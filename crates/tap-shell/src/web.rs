@@ -23,10 +23,10 @@ use objc2_foundation::{
 #[allow(deprecated)]
 use objc2_web_kit::WKProcessPool;
 use objc2_web_kit::{
-    WKAudiovisualMediaTypes, WKContentWorld, WKDownload, WKFrameInfo, WKNavigation,
-    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKPreferences,
-    WKSecurityOrigin, WKUIDelegate, WKUserContentController, WKUserScript,
+    WKAudiovisualMediaTypes, WKBackForwardListItem, WKContentWorld, WKDownload, WKFrameInfo,
+    WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
+    WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters,
+    WKPreferences, WKSecurityOrigin, WKUIDelegate, WKUserContentController, WKUserScript,
     WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
     WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeMemoryCache,
     WKWebsiteDataTypeOfflineWebApplicationCache, WKWindowFeatures,
@@ -996,6 +996,39 @@ const AUTOSCROLL_OFF: &str = "if (window.__tapAutoScrollDisable) window.__tapAut
 /// The tab's web view, if it has been made.
 pub fn existing(tab: TabId) -> Option<Retained<WKWebView>> {
     WEBS.with_borrow(|webs| webs.get(&tab).cloned())
+}
+
+/// The pages a tab can go back or forward to, nearest first, for the menu a held Back
+/// or Forward shows.
+pub fn history_steps(tab: TabId, back: bool) -> Vec<Retained<WKBackForwardListItem>> {
+    let Some(web) = existing(tab) else {
+        return Vec::new();
+    };
+    // SAFETY: plain calls on a live web view.
+    let list = unsafe {
+        let history = web.backForwardList();
+        if back {
+            history.backList()
+        } else {
+            history.forwardList()
+        }
+    };
+    let mut items: Vec<Retained<WKBackForwardListItem>> = list.iter().collect();
+    if back {
+        items.reverse();
+    }
+    items
+}
+
+/// Goes straight to a page from the tab's back-forward list, as one step.
+pub fn go_to_history_item(tab: TabId, item: &WKBackForwardListItem) {
+    if let Some(web) = existing(tab) {
+        // SAFETY: plain calls on a live web view, with an item from its own list.
+        unsafe {
+            note_navigation(&web);
+            web.goToBackForwardListItem(item);
+        }
+    }
 }
 
 /// Tap's own content world: the page can't see into it, so it can't read the word looked

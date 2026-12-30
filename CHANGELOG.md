@@ -7,6 +7,14 @@ Info.plist.
 
 ## Unreleased
 
+## 0.3.29 — 2026-12-30
+
+### Added
+
+- Holding Back or Forward opens a list of the pages that way, nearest first, each
+  with its site icon and its full address on hover. Pick one to go straight there.
+  Right-clicking the button opens the same list.
+
 ## 0.3.28 — 2026-12-26
 
 ### Fixed

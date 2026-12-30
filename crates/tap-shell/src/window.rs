@@ -52,7 +52,7 @@ use crate::{
     offers::{self, Offers},
     palette, panels,
     prefs::Kept,
-    rt, settings, signin,
+    rewind, rt, settings, signin,
     strip::Strip,
     web,
 };
@@ -465,33 +465,32 @@ fn fetch_door(
 
 /// Back, forward and reload, at the far end of the row.
 fn helm(mtm: MainThreadMarker, commands: &Commands, width: f64) -> [Retained<NSButton>; 3] {
+    let back = rewind::button(mtm, commands, "chevron.left", "Back", Command::Back);
+    let forward = rewind::button(mtm, commands, "chevron.right", "Forward", Command::Forward);
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("arrow.clockwise"),
+        Some(&NSString::from_str("Reload")),
+    );
+    // SAFETY: the target outlives the button (both live for the app's life), and
+    // `run:` takes the sender, as an action must.
+    let reload = unsafe {
+        NSButton::buttonWithImage_target_action(
+            &image.unwrap_or_default(),
+            Some(commands),
+            Some(sel!(run:)),
+            mtm,
+        )
+    };
+    reload.setBordered(false);
+    reload.setTag(Command::ReloadOrStop as isize);
+    reload.setToolTip(Some(&NSString::from_str("Reload")));
+    reload.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
     let doors = [
-        ("chevron.left", "Back", Command::Back),
-        ("chevron.right", "Forward", Command::Forward),
-        ("arrow.clockwise", "Reload", Command::ReloadOrStop),
+        Retained::into_super(back),
+        Retained::into_super(forward),
+        reload,
     ];
     doors
-        .map(|(symbol, name, command)| {
-            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &NSString::from_str(symbol),
-                Some(&NSString::from_str(name)),
-            );
-            // SAFETY: the target outlives the button (both live for the app's life), and
-            // `run:` takes the sender, as an action must.
-            let button = unsafe {
-                NSButton::buttonWithImage_target_action(
-                    &image.unwrap_or_default(),
-                    Some(commands),
-                    Some(sel!(run:)),
-                    mtm,
-                )
-            };
-            button.setBordered(false);
-            button.setTag(command as isize);
-            button.setToolTip(Some(&NSString::from_str(name)));
-            button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
-            button
-        })
         .into_iter()
         .enumerate()
         .map(|(index, button)| {

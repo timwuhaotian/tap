@@ -923,6 +923,39 @@ fn handle(request: &Value, reply: Reply) {
             }));
         }
         "history" => reply.say(json!({ "visits": rt::read(|b| b.history().len()) })),
+        "rewind" => {
+            let back = request.get("back").and_then(Value::as_bool).unwrap_or(true);
+            let Some(tab) = rt::read(Browser::active).flatten() else {
+                return reply.say(json!({ "error": "no active tab" }));
+            };
+            let steps = web::history_steps(tab, back);
+            let described: Vec<Value> = steps
+                .iter()
+                .map(|item| {
+                    // SAFETY: plain property reads on a live back-forward list item.
+                    unsafe {
+                        json!({
+                            "title": item.title().map(|t| t.to_string()).unwrap_or_default(),
+                            "url": item.URL().absoluteString().map(|u| u.to_string()).unwrap_or_default(),
+                        })
+                    }
+                })
+                .collect();
+            let Some(index) = request
+                .get("go")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                return reply.say(json!({ "back": back, "steps": described }));
+            };
+            let Some(item) = steps.get(index) else {
+                return reply.say(
+                    json!({ "error": format!("no history step {index}"), "steps": described }),
+                );
+            };
+            web::go_to_history_item(tab, item);
+            reply.say(json!({ "went": index, "steps": described }));
+        }
         "drag" => {
             // A press, a carry and (unless `release` is false) a let-go, through the
             // window as the hand would make them: from `from` to `to`, each [x, y] in

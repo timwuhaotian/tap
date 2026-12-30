@@ -36,6 +36,7 @@ mod panels;
 mod prefs;
 mod profile;
 mod reader;
+mod rewind;
 mod rt;
 mod settings;
 mod share;
