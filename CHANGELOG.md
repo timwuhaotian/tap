@@ -7,6 +7,14 @@ Info.plist.
 
 ## Unreleased
 
+## 0.3.30 — 2026-12-30
+
+### Fixed
+
+- Holding Back or Forward now opens the history list after one second while the
+  button is still pressed. Drag to a page and release to choose it; the list hides
+  on mouseup.
+
 ## 0.3.29 — 2026-12-30
 
 ### Added

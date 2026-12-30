@@ -15,7 +15,7 @@ use tap_core::{browser::Browser, location};
 
 use crate::{icons, menu::Command, palette, rt, web};
 
-const HOLD: f64 = 0.35;
+const HOLD: f64 = 1.0;
 
 pub fn button(
     mtm: MainThreadMarker,
@@ -122,15 +122,16 @@ impl HelmButton {
             );
             let Some(up) = next else {
                 long_press = true;
+                self.highlight(false);
+                if self.open_history(None) {
+                    return;
+                }
                 continue;
             };
             let point = self.convertPoint_fromView(up.locationInWindow(), None);
             let inside = palette::inside(self.bounds(), point);
             self.highlight(false);
             if !inside {
-                return;
-            }
-            if long_press && self.open_history(None) {
                 return;
             }
             crate::menu::run(self.tag());

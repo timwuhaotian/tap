@@ -1963,24 +1963,25 @@ thus user can choose click from them, just like how google chrome doing it"). Se
   reversed), the forward list as it stands (already nearest first). Empty for a tab
   with no page, such as one of Tap's own pages.
 - [x] **The menu** (`rewind.rs`, `window.rs`): the helm's Back and Forward buttons are
-  `TapHelmButton`, an `NSButton` that tells a click from a hold (0.35 s, Search's
-  `LongPressGesture`). A short click still goes back or forward one page. A hold opens
-  an `NSMenu` under the button listing the pages that way, nearest first, each titled
-  with the page's title (else its host, else its full address), its site icon or a
-  globe fallback, and its full address as the tooltip; picking one goes straight there
-  as one step (`goToBackForwardListItem:`). Right-clicking the button opens the same
-  menu at once, as Search and Chrome do.
-- [x] **The release keeps the menu up**: the menu opens on release after the hold, not
-  while the button is down, so letting go does not pick the first row and the list stays
-  up for a click. (`fixed-deviation` from Search, whose menu opens under the pointer
-  while held and picks the row under it on release.)
+  `TapHelmButton`, an `NSButton` that tells a click from a hold (1 s at the user's
+  request; Search's `LongPressGesture` uses 0.35 s). A short click still goes back or
+  forward one page. A hold opens an `NSMenu` under the button listing the pages that
+  way, nearest first, each titled with the page's title (else its host, else its full
+  address), its site icon or a globe fallback, and its full address as the tooltip;
+  picking one goes straight there as one step (`goToBackForwardListItem:`). Right-clicking
+  the button opens the same menu at once, as Search and Chrome do.
+- [x] **The hold opens the menu**: at the hold threshold, while the button is still
+  down, the menu opens under the button rather than waiting for mouseup. Dragging onto
+  a row and releasing picks it and hides the menu, as in Search's held-menu behavior;
+  the longer threshold is the user's requested `fixed-deviation`.
 - [x] **Bench** (`bench.rs`): `rewind back=true|false` lists the menu's rows as JSON,
   and `go=<index>` goes to one, for checking the list and a jump without synthetic
   mouse events.
-- Checked in a `TAP_PROBE` world against a local server: a→b→c gave Back rows
-  `Page b`, `Page a`; a hold then a click on the second row landed on `Page a` and left
-  `Page b`, `Page c` in Forward; the menu stayed up after release; right-click opened
-  the same list and Escape closed it; Forward held and clicked went forward.
+- Checked in a `TAP_PROBE` world against a local server: a→b→c gave Back rows `B`, `A`;
+  a 1.4 s hold showed the menu before mouseup; dragging to `A` and releasing landed on
+  `A` and hid the menu; releasing without dragging also hid it. Right-click still opens
+  the same list. The app and DMG were Accepted by Apple (Notarized Developer ID);
+  0.3.30 is installed in `/Applications`.
 
 ### M3 — Window chrome parity
 - Sidebar column and full tab bar, pins, groups, Fold, Peek, Little window
@@ -2759,7 +2760,7 @@ Resolved 2026-11-04, by copying Kil's setup:
 | 2026-11-28 | At the user's request, Copy Link to Highlight reads a selection in a frame (the link is the frame's address) or a text field (with the field's id as the fallback fragment) — §8 "0.3.21 — Highlight links from frames and text fields". |
 | 2026-11-29 | At the user's request ("空白页placeholder 和 页面加载效果我觉得不够cool … 把Tap设计成很酷的粒子字体并加入动态transition效果 参考 https://omarchy.org/ 并同步修改我们的app icon"), the blank tab's ripple mark becomes the word "Tap" in grains that strike in, glint, step aside from the pointer and burst apart as a page arrives, and the icon is redrawn as the same T in grains on a night plate (§8 "0.3.22 — Tap in grains", §13). Reverses the 2026-11-06 row's "small ripple mark" and the warm plate of 2026-11-04; the word is 200 × 100 pt, well under the bench that row called too big. `fixed-deviation`: Search leaves a blank tab empty. |
 | 2026-11-10 | At the user's request ("还是给tab增加一个close button吧，现在只能靠快捷键关闭tab"), every tab wide enough to show a title wears its close cross at rest, not only the live tab and the one under the pointer (`fixed-deviation` from Search's `TabBar.swift`, which shows it on hover alone). `strip.rs` draws and hit-tests the cross by one `titled` rule, so a cross is always where a click closes its tab; a tab down to its narrowest in a crowded row has room for neither title nor cross, and one on its way out fades with none. Verified through the bench: a click on a tab's cross closed it. |
-| 2026-12-30 | At the user's request, holding Back or Forward shows the pages that way, nearest first, in a menu under the button; a pick goes straight there as one step. Search's `Door`/`Rewind` is the reference, but the menu opens on release after the hold (not while held) so releasing leaves the list up to click (`fixed-deviation`). Right-click opens the same list at once. See §8 "Unreleased — Back and Forward held". |
+| 2026-12-30 | At the user's request, holding Back or Forward shows the pages that way, nearest first, in a menu under the button; a pick goes straight there as one step. The menu opens after a 1-second hold while the button is still down, rather than on release, so dragging to a row and releasing picks it and hides the menu on mouseup. The 1-second threshold is the user's requested `fixed-deviation` from Search's 0.35 s hold. Right-click opens the same list at once. See §8 "Unreleased — Back and Forward held". |
 
 ## Appendix A — Parity tracker
 
