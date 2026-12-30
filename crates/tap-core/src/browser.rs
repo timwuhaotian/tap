@@ -217,6 +217,9 @@ impl Recovery {
 pub struct Tab {
     pub id: TabId,
     url: String,
+    /// The address submitted from the field, counted before the load finishes. A redirect
+    /// gets its own visit; the submitted one must not be counted again at `page_finished`.
+    history_request: Option<String>,
     title: String,
     loading: bool,
     progress: f64,
@@ -254,6 +257,7 @@ impl Tab {
         Tab {
             id,
             url: String::new(),
+            history_request: None,
             title: String::new(),
             loading: false,
             progress: 0.0,
@@ -1883,11 +1887,22 @@ impl Browser {
         self.editing = None;
         self.dirty.insert(BrowserFields::EDITING);
         let blank_in_front = self.active_tab().is_some_and(Tab::is_blank);
-        if editing.launching && !blank_in_front {
+        let id = if editing.launching && !blank_in_front {
             let place = self.place_for_front();
-            self.open_at(Some(&url), true, None, Some(place));
+            Some(self.open_at(Some(&url), true, None, Some(place)))
         } else if let Some(id) = self.active {
             self.go(id, &url);
+            Some(id)
+        } else {
+            None
+        };
+        if let Some(id) = id
+            && self.history.record(url.as_str(), "", history::now())
+        {
+            self.history_changed = true;
+            if let Some(tab) = self.tab_mut(id) {
+                tab.history_request = Some(url.as_str().to_owned());
+            }
         }
     }
 
@@ -1895,6 +1910,7 @@ impl Browser {
     pub fn go(&mut self, id: TabId, url: &Url) {
         let Some(tab) = self.tab_mut(id) else { return };
         url.as_str().clone_into(&mut tab.url);
+        tab.history_request = None;
         tab.title.clear();
         tab.awake = true;
         tab.failure = None;
@@ -2408,7 +2424,8 @@ impl Browser {
         }
     }
 
-    /// A page finished loading in the tab: a visit, kept in history.
+    /// A page finished loading in the tab: keep its final address, unless Return already
+    /// recorded the request (a redirect gets a separate visit).
     pub fn page_finished(&mut self, id: TabId) {
         if self.find.open()
             && self.active == Some(id)
@@ -2418,9 +2435,15 @@ impl Browser {
             let outs = self.find.look(Some(id), true);
             self.finding(outs);
         }
+        let requested = self
+            .index(id)
+            .and_then(|index| self.tabs[index].history_request.take());
         let Some(tab) = self.tab(id) else { return };
         let (url, title) = (tab.url.clone(), tab.title.clone());
-        if self.history.record(&url, &title, history::now()) {
+        let record = requested
+            .as_deref()
+            .is_none_or(|requested| history::identity(requested) != history::identity(&url));
+        if record && self.history.record(&url, &title, history::now()) {
             self.history_changed = true;
         }
     }
@@ -3837,6 +3860,59 @@ mod tests {
             effects.iter().any(|e| matches!(e, Effect::SaveHistory(history, _)
                 if String::from_utf8_lossy(&history.encode(history::now())).contains("Example Domain")))
         );
+    }
+
+    #[test]
+    fn return_remembers_the_requested_address_before_the_page_finishes() {
+        let mut browser = Browser::new();
+        let id = browser.active().expect("a tab");
+        browser.begin_editing(false);
+        browser.set_typed("https://example.com/old", false);
+        browser.submit();
+
+        assert!(
+            browser
+                .history()
+                .suggestions("old", 10, history::now())
+                .iter()
+                .any(|suggestion| suggestion.url == "https://example.com/old"),
+            "Return is a visit even before WebKit finishes or redirects"
+        );
+
+        browser.page_url(id, "https://example.com/new");
+        browser.page_title(id, "New page");
+        browser.page_finished(id);
+        let visits: Vec<serde_json::Value> =
+            serde_json::from_slice(&browser.history().encode(history::now()))
+                .expect("history encodes");
+        for address in ["https://example.com/old", "https://example.com/new"] {
+            let visit = visits
+                .iter()
+                .find(|visit| visit["url"].as_str() == Some(address))
+                .unwrap_or_else(|| panic!("missing {address}: {visits:?}"));
+            assert_eq!(visit["count"].as_i64(), Some(1), "{address}");
+        }
+    }
+
+    #[test]
+    fn finishing_a_submitted_page_does_not_count_it_twice() {
+        let mut browser = Browser::new();
+        let id = browser.active().expect("a tab");
+        browser.begin_editing(false);
+        browser.set_typed("https://example.com/", false);
+        browser.submit();
+        assert_eq!(browser.history().len(), 1);
+
+        browser.page_title(id, "Example");
+        browser.page_finished(id);
+        let visits: Vec<serde_json::Value> =
+            serde_json::from_slice(&browser.history().encode(history::now()))
+                .expect("history encodes");
+        let visit = visits
+            .iter()
+            .find(|visit| visit["url"].as_str() == Some("https://example.com/"))
+            .expect("the submitted page");
+        assert_eq!(visit["count"].as_i64(), Some(1));
     }
 
     #[test]

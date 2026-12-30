@@ -7,6 +7,13 @@ Info.plist.
 
 ## Unreleased
 
+## 0.3.31 — 2026-12-30
+
+### Fixed
+
+- Addresses submitted with Return are kept in history immediately, including addresses
+  that redirect; finishing the page no longer counts the same visit twice.
+
 ## 0.3.30 — 2026-12-30
 
 ### Fixed

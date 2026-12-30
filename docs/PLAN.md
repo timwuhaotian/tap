@@ -24,6 +24,16 @@ of Tap from the start:
 
 ## 2. Decisions
 
+**2026-12-30 addresses submitted with Return enter history immediately:** a manually
+entered address is recorded when the field submits, not only when WebKit finishes. A
+redirect therefore keeps both the requested address and the final page, and a slow or
+unfinished load is not forgotten. `Browser::submit` records the resolved target and marks
+the tab's `history_request`; `page_finished` records only a different final identity, so
+the same visit is not counted twice (`fixed-deviation` from Search's finish-only recording).
+Tests: `browser::tests::return_remembers_the_requested_address_before_the_page_finishes`
+and `finishing_a_submitted_page_does_not_count_it_twice`. Released as 0.3.31: the app and
+DMG were Accepted by Apple (Notarized Developer ID) and installed in `/Applications`.
+
 **2026-12-26 browsing and import fixes:** Keep edited rich text protected after
 blur, and resolve schemes only at the start of the address. Closing a group that
 contains every tab selects a new tab before closing its members. Icon requests stop at an oversized
@@ -2835,7 +2845,7 @@ added below this one as M1 starts.
 | FrameRate.swift | 156 | sys/power, w/frame_rate | M5 | todo |
 | FullScreenEscape.swift | 396 | s/ui/full_screen_escape | M5 | todo |
 | Hidden.swift | 87 | s/ui/hidden | M5 | todo |
-| History.swift | 639 | c/history | M2 | partial |
+| History.swift | 639 | c/history | M2 | partial (2026-12-30: submitted addresses are recorded at Return as well as the final page, `fixed-deviation` from finish-only recording) |
 | Icons.swift | 859 | c/icons_index, w/icons, a | M2 | partial |
 | ImageMenu.swift | 290 | w/image_menu, a | M5 | todo |
 | Import.swift | 1576 | i/{found,chromium,safari,firefox} | M6 | partial (0.1.4: found, Chromium history and bookmarks; 0.1.5: Chromium passwords, profiles; icons, Mozilla to come) |

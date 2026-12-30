@@ -33,7 +33,8 @@ with its own name and icon, and with fixes of its own.
   path or query, with a grey ending after the caret when it can finish an address.
   Tab or → takes the ending; ↓ and ↑ walk the suggestions into the field (↑ back
   to the top restores what you typed); Return opens the suggestion you land on.
-  Pinyin and kana are left alone while an input method is composing. Typing updates
+  Pinyin and kana are left alone while an input method is composing. Return keeps the
+  address you entered even if the page redirects or is still loading. Typing updates
   only the layouts, completions and suggestion cards that actually changed.
 - **Tabs across the top**, with the traffic lights in the row: ⌘T, ⌘W, ⇧⌘T, ⌃Tab,
   ⌘1–⌘9, links opened behind the page with ⌘-click, and a × on tabs wide enough to
