@@ -31,8 +31,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSBezierPath, NSButton, NSEvent, NSImage, NSLineCapStyle, NSModalResponseOK, NSResponder,
-    NSSavePanel, NSView, NSWorkspace,
+    NSAccessibility, NSBezierPath, NSButton, NSEvent, NSImage, NSLineCapStyle, NSModalResponseOK,
+    NSResponder, NSSavePanel, NSView, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDate, NSDateFormatter, NSDateFormatterStyle, NSDictionary,
@@ -254,6 +254,7 @@ pub fn button(mtm: MainThreadMarker) -> Retained<NSButton> {
     };
     button.setBordered(false);
     button.setToolTip(Some(&NSString::from_str("Downloads")));
+    button.setAccessibilityLabel(Some(&NSString::from_str("Downloads")));
     button
 }
 

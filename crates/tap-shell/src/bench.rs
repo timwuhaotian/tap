@@ -50,7 +50,7 @@ use tap_core::{
 use crate::{
     address_bar, agent, bring, dialogs, downloads, links,
     menu::{self, Command},
-    profile, rt, settings, sleep, store, update, web, window,
+    page_image, profile, rt, settings, sleep, store, update, web, window,
 };
 
 /// The longest request line read: a line that never ends is not a request.
@@ -862,6 +862,18 @@ fn handle(request: &Value, reply: Reply) {
         "command" => {
             // A command as its menu item or the find bar's buttons send it.
             let tag = match text("name").as_deref() {
+                Some("back") => Command::Back,
+                Some("forward") => Command::Forward,
+                Some("reload") => Command::Reload,
+                Some("reloadFromOrigin") => Command::ReloadFromOrigin,
+                Some("reloadOrStop") => Command::ReloadOrStop,
+                Some("stop") => Command::Stop,
+                Some("newTab") => Command::NewTab,
+                Some("reopenTab") => Command::ReopenTab,
+                Some("closeTab") => Command::CloseTab,
+                Some("openLocation") => Command::OpenLocation,
+                Some("nextTab") => Command::NextTab,
+                Some("previousTab") => Command::PreviousTab,
                 Some("find") => Command::Find,
                 Some("findNext") => Command::FindNext,
                 Some("findPrevious") => Command::FindPrevious,
@@ -1061,11 +1073,106 @@ fn handle(request: &Value, reply: Reply) {
         "front" => {
             // The app in front with its window key: responder-chain actions (⌘C,
             // ⌘A) and real keystrokes need a key window, which a background
-            // launch leaves out.
+            // launch leaves out. `fit` shrinks the window to at most that many
+            // points on its longest side; `still` puts every animation in place at
+            // once, for an agent driving Tap by screenshots.
             NSApplication::sharedApplication(mtm).activate();
             window::bring_forward();
-            reply.say(json!({ "front": true }));
+            let still = request
+                .get("still")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            crate::motion::set_still(still);
+            if let Some(fit) = request.get("fit").and_then(Value::as_f64) {
+                window::fit(fit);
+            }
+            // Activation is asynchronous: answer once Tap is actually in front (or a second has passed).
+            wait_front(reply, 1.0);
         }
+        "window" => reply.say(window::window_info()),
+        "layout" => reply.say(window::layout()),
+        "status" => {
+            // One look at where Tap stands: the tab in front, the field, loading, the
+            // window's place and any page dialog waiting.
+            let mut out = rt::read(|browser| {
+                let active = browser.active_tab();
+                json!({
+                    "active": browser.active().map(|id| id.0.to_string()),
+                    "tab": active.map(|tab| describe(browser, tab)),
+                    "tabs": browser.tabs().len(),
+                    "editing": browser.editing().is_some(),
+                    "typed": browser.editing().map(|e| e.typed.clone()),
+                    "loading": active.is_some_and(Tab::loading),
+                })
+            })
+            .unwrap_or_else(|| json!({}));
+            out["window"] = window::window_info();
+            out["dialogs"] = dialogs::pending();
+            reply.say(out);
+        }
+        "screenshot" => {
+            // The page's whole picture as a PNG file (Copy Page as Image's createPDF→PNG),
+            // without Screen Recording and without the tab being in front. The path is
+            // the one given, or a file in the store folder.
+            let Some(id) = tab_id(request) else {
+                return reply.say(json!({ "error": "no such tab" }));
+            };
+            let path = text("path").filter(|p| !p.is_empty()).map_or_else(
+                || store::file(&format!("screenshot-{}.png", id.0)),
+                std::path::PathBuf::from,
+            );
+            with_page(id, reply, move |web, reply| {
+                let reply = std::cell::RefCell::new(Some(reply));
+                page_image::png(&web, move |png| {
+                    let Some(reply) = reply.borrow_mut().take() else {
+                        return;
+                    };
+                    let Some(png) = png else {
+                        return reply.say(json!({ "error": "the page could not be captured" }));
+                    };
+                    if let Some(parent) = path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    match std::fs::write(&path, &png) {
+                        Ok(()) => {
+                            let size = page_image::png_size(&png);
+                            reply.say(json!({
+                                "path": path.display().to_string(),
+                                "bytes": png.len(),
+                                "width": size.map(|(w, _)| w),
+                                "height": size.map(|(_, h)| h),
+                            }));
+                        }
+                        Err(error) => reply.say(json!({
+                            "error": format!("cannot write {}: {error}", path.display())
+                        })),
+                    }
+                });
+            });
+        }
+        "back" | "forward" | "reload" => {
+            // A history step or a reload of a named tab, in front or behind.
+            let Some(id) = tab_id(request) else {
+                return reply.say(json!({ "error": "no such tab" }));
+            };
+            let action = match verb {
+                "back" => 0,
+                "forward" => 1,
+                _ => 2,
+            };
+            rt::dispatch(move |browser| {
+                browser.select(id);
+                match action {
+                    0 => browser.back(),
+                    1 => browser.forward(),
+                    _ => browser.reload(),
+                }
+            });
+            reply.say(describe_id(id));
+        }
+        "dialog" => reply.say(dialogs::bench(request)),
         "copyfield" => {
             // The field editor's copy:, invoked directly: responder-chain
             // delivery needs a key window, which a background launch leaves out.
@@ -1118,6 +1225,18 @@ fn wait(id: TabId, seconds: f64, reply: Reply) {
             wait(id, seconds - 0.1, reply);
         }
     });
+}
+
+/// Answers once Tap is the active app (AppKit's activation is asynchronous), or after
+/// `seconds` have passed.
+fn wait_front(reply: Reply, seconds: f64) {
+    if window::frontmost() || seconds <= 0.0 {
+        let mut out = window::window_info();
+        out["front"] = json!(true);
+        reply.say(out);
+        return;
+    }
+    later(0.05, move || wait_front(reply, seconds - 0.05));
 }
 
 /// Runs `work` on the main thread after `seconds`.

@@ -442,6 +442,11 @@ define_class!(
     pub struct PageView;
 
     impl PageView {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
         #[unsafe(method(willOpenMenu:withEvent:))]
         fn will_open_menu(&self, menu: &NSMenu, event: &NSEvent) {
             // SAFETY: NSView's own hook, handed on as WebKit expects.

@@ -9,6 +9,7 @@
     scripts/bench eval id=3 js='document.title'
     scripts/bench test-forms                         # WebKit form regression tests
     scripts/bench test-agent                         # WebKit agent snapshot/eval regression tests
+    scripts/bench test-drive                         # window, layout, screenshot and native verbs
     scripts/bench test-reload                        # ⌘R recovers a load that failed against a down server
     scripts/bench test-fullscreen                    # switching tabs during WebKit's fullscreen handoff
 
@@ -505,6 +506,166 @@ def test_fullscreen():
         httpd.shutdown()
 
 
+def test_drive():
+    if world() is None:
+        raise RuntimeError("test-drive requires TAP_PROBE and an isolated test world")
+    import tempfile
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    pages = {
+        "/index.html": (
+            b'<!doctype html><html><head><title>Drive test</title></head><body>'
+            b'<h1>Drive test</h1><button id="b">Press me</button>'
+            b'<input id="i" placeholder="say something">'
+            b'<a href="/next.html">Next page</a></body></html>'
+        ),
+        "/next.html": (
+            b'<!doctype html><html><head><title>Next page</title></head>'
+            b'<body><h1>Next page</h1></body></html>'
+        ),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = pages.get(self.path)
+            if body is None:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    tab = request({"do": "open", "url": f"{base}/index.html"})["id"]
+    checks = 0
+
+    def check(ok, message):
+        nonlocal checks
+        checks += 1
+        if not ok:
+            raise RuntimeError(message)
+
+    def until(look, explanation):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if look():
+                return
+            time.sleep(0.05)
+        raise RuntimeError(explanation)
+
+    try:
+        request({"do": "wait", "id": tab})
+        request({"do": "select", "id": tab})
+
+        front = request({"do": "front"})
+        check(front.get("front") is True and front.get("frontmost") is True,
+              "front makes Tap the app in front")
+
+        win = request({"do": "window"})
+        check(isinstance(win.get("window"), list) and len(win["window"]) == 4,
+              "window names the window's screen frame")
+        check(isinstance(win.get("page"), list) and len(win["page"]) == 4,
+              "window names the page's place in the window")
+        check(isinstance(win.get("scale"), (int, float)) and win["scale"] >= 1,
+              "window names the backing scale")
+        check(win.get("bar") and win.get("strip") and win.get("stage"),
+              "window names the strip, bar and stage")
+
+        layout = request({"do": "layout"})
+        slots = layout.get("slots", [])
+        tab_slot = next((s for s in slots if s.get("kind") == "tab" and s.get("id") == tab), None)
+        check(tab_slot is not None and tab_slot.get("title") == "Drive test",
+              "layout lists the tab with its title")
+        check(tab_slot.get("active") is True and len(tab_slot.get("rect", [])) == 4,
+              "layout marks the active tab and gives its rect")
+        check(all(len(layout.get(k, {}).get(w, [])) == 4 for k, w in
+                   [("helm", "back"), ("helm", "forward"), ("helm", "reload"),
+                    ("buttons", "star"), ("buttons", "bookmarks"), ("buttons", "downloads")]),
+              "layout gives every chrome button")
+        check(len(layout.get("plus", [])) == 4, "layout gives the plus")
+
+        state = request({"do": "status"})
+        check(state.get("active") == tab and state.get("tab", {}).get("title") == "Drive test",
+              "state names the tab in front")
+        check(state.get("window", {}).get("frontmost") is True,
+              "state carries the window's state")
+        check(state.get("dialogs", {}).get("pending") == [],
+              "state lists waiting dialogs")
+
+        snap = request({"do": "snapshot", "id": tab})
+        check(snap.get("controls") and all(len(c.get("rect", [])) == 4 for c in snap["controls"]),
+              "every snapshot control has a rect")
+        check(snap.get("viewport", {}).get("width", 0) > 0
+              and snap.get("viewport", {}).get("height", 0) > 0,
+              "the snapshot names the viewport")
+        button = next((c for c in snap["controls"] if c.get("name") == "Press me"), None)
+        check(button is not None and button["rect"][2] > 0 and button["rect"][3] > 0,
+              "a control's rect is not empty")
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "page.png")
+            shot = request({"do": "screenshot", "id": tab, "path": path})
+            with open(path, "rb") as image:
+                data = image.read()
+            check(shot.get("path") == path and data.startswith(b"\x89PNG\r\n\x1a\n"),
+                  "screenshot writes a PNG file")
+            check(shot.get("width") == snap["viewport"]["width"] * win["scale"]
+                  and shot.get("height") >= snap["viewport"]["height"] * win["scale"],
+                  "screenshot names its pixel size")
+
+        def title():
+            return request({"do": "eval", "id": tab, "js": "document.title"})["value"]
+
+        request({"do": "go", "id": tab, "url": f"{base}/next.html"})
+        until(lambda: title() == "Next page", "go did not load the next page")
+        request({"do": "back", "id": tab})
+        until(lambda: title() == "Drive test", "back did not return to the first page")
+        request({"do": "forward", "id": tab})
+        until(lambda: title() == "Next page", "forward did not go to the next page")
+        request({"do": "reload", "id": tab})
+        until(lambda: title() == "Next page", "reload did not keep the page")
+
+        request({"do": "command", "name": "find"})
+        check(request({"do": "probe"})["find"]["open"] is True,
+              "command opens find")
+        request({"do": "command", "name": "closeFind"})
+        check(request({"do": "probe"})["find"]["open"] is False,
+              "command closes find")
+
+        field = request({"do": "field", "text": "about:blank"})
+        check(field.get("field") == "about:blank",
+              "field types into the address field")
+        request({"do": "fieldkey", "key": "escape"})
+        check(request({"do": "probe"})["field"] is False,
+              "escape closes the address field")
+
+        empty = request({"do": "dialog"})
+        check(empty.get("pending") == [], "dialog lists the waiting questions")
+        try:
+            request({"do": "dialog", "action": "accept"})
+            refused = False
+        except RuntimeError as error:
+            refused = "no dialog" in str(error)
+        check(refused, "answering with no dialog waiting fails clearly")
+
+        fitted = request({"do": "front", "fit": 1000})
+        check(max(fitted["window"][2], fitted["window"][3]) <= 1000.5,
+              "front fit shrinks the window")
+    finally:
+        request({"do": "close", "id": tab})
+        server.shutdown()
+    print(f"drive: {checks} checks passed")
+
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__.strip())
@@ -514,6 +675,13 @@ def main(argv):
             test_forms()
         except (OSError, RuntimeError, KeyError, ValueError) as error:
             print(f"forms: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if argv[0] == "test-drive":
+        try:
+            test_drive()
+        except (OSError, RuntimeError, KeyError, ValueError) as error:
+            print(f"drive: {error}", file=sys.stderr)
             return 1
         return 0
     if argv[0] == "test-agent":

@@ -27,6 +27,7 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
+    NSAccessibility, NSAccessibilityButtonRole, NSAccessibilityRadioButtonRole,
     NSApplicationDidBecomeActiveNotification, NSApplicationDidHideNotification,
     NSApplicationDidResignActiveNotification, NSApplicationDidUnhideNotification, NSBezierPath,
     NSColor, NSCompositingOperation, NSEvent, NSEventMask, NSEventModifierFlags, NSGraphicsContext,
@@ -34,7 +35,8 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::CGContext;
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString, NSUserDefaults,
+    NSArray, NSNotification, NSNotificationCenter, NSPoint, NSRect, NSSize, NSString,
+    NSUserDefaults,
 };
 use objc2_quartz_core::CADisplayLink;
 use tap_core::{
@@ -46,7 +48,7 @@ use tap_core::{
 };
 
 use crate::{
-    downloads, icons,
+    ax, downloads, icons,
     menu::Commands,
     motion::{self, Aim, Curve, Flock, Follow, Frames, Glide, Loading, Reveal},
     palette, prefs, rt,
@@ -187,6 +189,198 @@ pub fn slot_rects() -> Vec<[f64; 4]> {
             })
             .unwrap_or_default()
     })
+}
+
+/// One slot of the tab row as laid out: a tab or a group's heading.
+pub struct SlotBox {
+    pub kind: &'static str,
+    pub tab: Option<TabId>,
+    pub group: Option<String>,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+    pub folded: Option<bool>,
+    pub colour: Option<String>,
+    pub rect: [f64; 4],
+    pub close: Option<[f64; 4]>,
+}
+
+/// The row as laid out now: each tab and group heading with its rectangle, and where
+/// the plus stands, in the strip's points from its top left.
+pub fn layout_slots() -> (Vec<SlotBox>, Option<[f64; 4]>) {
+    LIVE_STRIP.with_borrow(|slot| {
+        let Some(strip) = slot.as_ref() else {
+            return (Vec::new(), None);
+        };
+        let bar = strip.look_now().bar;
+        let width = strip.bounds().size.width;
+        rt::read(|browser| {
+            let (row, _, layout) = strip.row_layout(browser, width, trailing(bar));
+            let boxes = row
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let rect = layout.tabs.get(index).copied().unwrap_or_default();
+                    let rect = [
+                        rect.origin.x,
+                        rect.origin.y,
+                        rect.size.width,
+                        rect.size.height,
+                    ];
+                    match item {
+                        Item::Heading(place) => {
+                            let group = browser.groups().get(*place);
+                            Some(SlotBox {
+                                kind: "group",
+                                tab: None,
+                                group: group.map(|g| g.id.clone()),
+                                title: group.map(|g| g.name.clone()).unwrap_or_default(),
+                                url: String::new(),
+                                active: false,
+                                folded: group.map(|g| g.collapsed),
+                                colour: group.and_then(|g| g.colour.clone()),
+                                rect,
+                                close: None,
+                            })
+                        }
+                        Item::Tab(index) => {
+                            let tab = browser.tabs().get(*index)?;
+                            let target = NSRect::new(
+                                NSPoint::new(rect[0], rect[1]),
+                                NSSize::new(rect[2], rect[3]),
+                            );
+                            Some(SlotBox {
+                                kind: "tab",
+                                tab: Some(tab.id),
+                                group: None,
+                                title: tab.label(),
+                                url: tab.url().to_owned(),
+                                active: browser.active() == Some(tab.id),
+                                folded: None,
+                                colour: None,
+                                rect,
+                                close: titled(target).then(|| {
+                                    let close = close_rect(target);
+                                    [
+                                        close.origin.x,
+                                        close.origin.y,
+                                        close.size.width,
+                                        close.size.height,
+                                    ]
+                                }),
+                            })
+                        }
+                    }
+                })
+                .collect();
+            let plus = [
+                layout.plus.origin.x,
+                layout.plus.origin.y,
+                layout.plus.size.width,
+                layout.plus.size.height,
+            ];
+            (boxes, Some(plus))
+        })
+        .unwrap_or((Vec::new(), None))
+    })
+}
+
+/// The row as accessibility elements: one radio button per tab, a button per group
+/// heading and for the plus, each in screen coordinates and pressable.
+fn ax_children(strip: &Strip, mine: Option<Retained<NSArray>>) -> *mut NSArray {
+    let mtm = MainThreadMarker::from(strip);
+    let parent: Retained<AnyObject> = Retained::from(strip.retain());
+    let (slots, plus) = layout_slots();
+    let screen = |r: [f64; 4]| {
+        crate::window::screen_rect(
+            strip,
+            NSRect::new(NSPoint::new(r[0], r[1]), NSSize::new(r[2], r[3])),
+        )
+    };
+    let mut children: Vec<Retained<AnyObject>> = Vec::new();
+    for slot in slots {
+        if let Some(id) = slot.tab {
+            let press = Box::new(move || {
+                rt::dispatch(move |browser| browser.select(id));
+            });
+            // SAFETY: AppKit's own accessibility role constant.
+            let role = unsafe { NSAccessibilityRadioButtonRole };
+            let value = if slot.active { "1" } else { "0" };
+            let help = (!slot.url.is_empty()).then_some(slot.url.as_str());
+            let element = ax::element(
+                mtm,
+                &format!("tab:{}", id.0),
+                role,
+                &slot.title,
+                Some(value),
+                help,
+                screen(slot.rect),
+                &parent,
+                Some(press),
+            );
+            element.setAccessibilitySelected(slot.active);
+            children.push(Retained::from(element));
+        } else {
+            let Some(group) = slot.group else {
+                continue;
+            };
+            let key = format!("group:{group}");
+            let press = Box::new(move || {
+                let group = group.clone();
+                rt::dispatch(move |browser| {
+                    if let Some(place) = browser.groups().iter().position(|g| g.id == group) {
+                        browser.toggle_group(place);
+                    }
+                });
+            });
+            // SAFETY: AppKit's own accessibility role constant.
+            // SAFETY: AppKit's own accessibility role constant.
+            let role = unsafe { NSAccessibilityButtonRole };
+            let label = format!("Group {}", slot.title);
+            let help = if slot.folded == Some(true) {
+                "Group, folded. Press to open."
+            } else {
+                "Group. Press to fold."
+            };
+            let element = ax::element(
+                mtm,
+                &key,
+                role,
+                &label,
+                None,
+                Some(help),
+                screen(slot.rect),
+                &parent,
+                Some(press),
+            );
+            children.push(Retained::from(element));
+        }
+    }
+    if let Some(plus) = plus {
+        let press = Box::new(|| {
+            rt::dispatch(|browser| browser.begin_editing(true));
+        });
+        // SAFETY: AppKit's own accessibility role constant.
+        let role = unsafe { NSAccessibilityButtonRole };
+        let element = ax::element(
+            mtm,
+            "plus",
+            role,
+            "New Tab",
+            None,
+            Some("Open a new tab"),
+            screen(plus),
+            &parent,
+            Some(press),
+        );
+        children.push(Retained::from(element));
+    }
+    if let Some(mine) = mine {
+        for object in &mine {
+            children.push(object);
+        }
+    }
+    ax::array(&children)
 }
 
 fn redraw_strip() {
@@ -827,6 +1021,14 @@ define_class!(
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
             true
+        }
+
+        #[unsafe(method(accessibilityChildren))]
+        fn accessibility_children(&self) -> *mut NSArray {
+            // SAFETY: NSView's own children (the buttons and the field, when it is here).
+            let mine: Option<Retained<NSArray>> =
+                unsafe { msg_send![super(self), accessibilityChildren] };
+            ax_children(self, mine)
         }
 
         #[unsafe(method(mouseDownCanMoveWindow))]

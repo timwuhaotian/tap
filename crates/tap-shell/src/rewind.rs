@@ -6,8 +6,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSButton, NSCellImagePosition, NSControl, NSEvent, NSEventMask,
-    NSEventTrackingRunLoopMode, NSImage, NSMenu, NSMenuItem, NSResponder, NSView,
+    NSAccessibility, NSAutoresizingMaskOptions, NSButton, NSCellImagePosition, NSControl, NSEvent,
+    NSEventMask, NSEventTrackingRunLoopMode, NSImage, NSMenu, NSMenuItem, NSResponder, NSView,
 };
 use objc2_foundation::{NSCopying, NSDate, NSPoint, NSRect, NSSize, NSString};
 use objc2_web_kit::WKBackForwardListItem;
@@ -36,6 +36,7 @@ pub fn button(
     button.setBordered(false);
     button.setImagePosition(NSCellImagePosition::ImageOnly);
     button.setToolTip(Some(&NSString::from_str(name)));
+    button.setAccessibilityLabel(Some(&NSString::from_str(name)));
     button.setTag(command as isize);
     button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
     // SAFETY: the commands object lives for the app's life, longer than the button, and

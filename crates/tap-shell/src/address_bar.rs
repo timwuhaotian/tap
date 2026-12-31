@@ -13,14 +13,15 @@ use std::{
 };
 
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, NSObject},
     sel,
 };
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSCursor, NSEvent, NSFontWeightMedium, NSImage,
-    NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSResponder, NSView,
+    NSAccessibility, NSAccessibilityTextFieldRole, NSBezierPath, NSColor, NSCursor, NSEvent,
+    NSFontWeightMedium, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSResponder,
+    NSTextField, NSView,
 };
 use objc2_foundation::{
     NSArray, NSDate, NSDateFormatter, NSDateFormatterStyle, NSPoint, NSRect, NSSize, NSString,
@@ -34,6 +35,7 @@ use tap_core::{
 };
 
 use crate::{
+    ax,
     motion::{Frames, Loading},
     palette, prefs, rt, web,
 };
@@ -95,6 +97,57 @@ fn capsule(width: f64) -> NSRect {
         NSPoint::new(LEAD, (palette::BAR - CAPSULE) / 2.0),
         NSSize::new((width - LEAD - 10.0).max(0.0), CAPSULE),
     )
+}
+
+/// The bar as accessibility elements: the address itself as an editable text field
+/// (pressing it opens the field), and the buttons that sit on the bar.
+fn ax_children(bar: &AddressBar, mine: Option<Retained<NSArray>>) -> *mut NSArray {
+    let mtm = MainThreadMarker::from(bar);
+    let mut children: Vec<Retained<AnyObject>> = Vec::new();
+    let subviews = bar.subviews();
+    let editing = subviews
+        .iter()
+        .any(|view| view.downcast_ref::<NSTextField>().is_some());
+    if !editing {
+        let parent: Retained<AnyObject> = Retained::from(bar.retain());
+        let address = rt::read(|browser| browser.active_tab().map(|tab| tab.url().to_owned()))
+            .flatten()
+            .unwrap_or_default();
+        let value = if address.is_empty() {
+            "Search or enter address"
+        } else {
+            address.as_str()
+        };
+        let capsule = capsule(bar.bounds().size.width);
+        let frame = crate::window::screen_rect(bar, text_rect(capsule));
+        let press = Box::new(|| {
+            rt::dispatch(|browser| {
+                if browser.editing().is_none() {
+                    browser.begin_editing(false);
+                }
+            });
+        });
+        // SAFETY: AppKit's own accessibility role constant.
+        let role = unsafe { NSAccessibilityTextFieldRole };
+        let element = ax::element(
+            mtm,
+            "address",
+            role,
+            "Address and search",
+            Some(value),
+            Some("Press to edit the address"),
+            frame,
+            &parent,
+            Some(press),
+        );
+        children.push(Retained::from(element));
+    }
+    if let Some(mine) = mine {
+        for object in &mine {
+            children.push(object);
+        }
+    }
+    ax::array(&children)
 }
 
 fn visible_capsule(dirty: NSRect, capsule: NSRect) -> Option<NSRect> {
@@ -336,6 +389,14 @@ define_class!(
             true
         }
 
+        #[unsafe(method(accessibilityChildren))]
+        fn accessibility_children(&self) -> *mut NSArray {
+            // SAFETY: NSView's own children (the buttons and the field, when it is here).
+            let mine: Option<Retained<NSArray>> =
+                unsafe { msg_send![super(self), accessibilityChildren] };
+            ax_children(self, mine)
+        }
+
         #[unsafe(method(mouseDownCanMoveWindow))]
         fn can_move_window(&self) -> bool {
             false
@@ -383,7 +444,11 @@ impl AddressBar {
     pub fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars::default());
         // SAFETY: NSView's designated initialiser.
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // SAFETY: AppKit's own accessibility role constant.
+        view.setAccessibilityRole(Some(unsafe { objc2_app_kit::NSAccessibilityGroupRole }));
+        view.setAccessibilityLabel(Some(&NSString::from_str("Address bar")));
+        view
     }
 
     /// A tick of the load in front: the line's target moved, began or ended. The

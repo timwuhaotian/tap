@@ -29,8 +29,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSModalResponse, NSModalResponseOK,
-    NSOpenPanel, NSSecureTextField, NSTextField, NSView,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSModalResponse,
+    NSModalResponseOK, NSOpenPanel, NSSecureTextField, NSTextField, NSView,
 };
 use objc2_foundation::{
     NSArray, NSCopying, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLAuthenticationChallenge,
@@ -39,6 +39,7 @@ use objc2_foundation::{
     NSURLSessionAuthChallengeDisposition,
 };
 use objc2_web_kit::{WKFrameInfo, WKOpenPanelParameters, WKWebView};
+use serde_json::{Value, json};
 use tap_core::{browser::TabId, identity};
 
 use crate::rt;
@@ -67,10 +68,24 @@ impl Drop for Held {
     }
 }
 
+/// A question waiting on a sheet: what it is, and how to end it as the button pressed
+/// would.
+struct Pending {
+    serial: u64,
+    kind: &'static str,
+    message: String,
+    buttons: usize,
+    field: Option<Retained<NSTextField>>,
+    settle: Box<dyn FnOnce(NSModalResponse)>,
+}
+
 thread_local! {
     static HELD: RefCell<HashMap<TabId, Vec<Held>>> = RefCell::new(HashMap::new());
     /// A test run's questions, in the order they would have been shown (bench `probe`).
     static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The sheets standing open, for `tap dialog` to list and answer.
+    static PENDING: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
+    static NEXT_PENDING: Cell<u64> = const { Cell::new(0) };
 }
 
 fn testing() -> bool {
@@ -134,22 +149,126 @@ fn alert(mtm: MainThreadMarker, frame: &WKFrameInfo, message: &NSString) -> Reta
 }
 
 /// The sheet over the page's window, or a test run's note of it, answered as cancelled.
-fn show(alert: &NSAlert, web: &WKWebView, finish: impl FnOnce(NSModalResponse) + 'static) {
+/// `kind` names the question for `tap dialog`, and `field` is a prompt's text field, so
+/// an answer from the bench can fill it in before pressing OK.
+fn show(
+    kind: Option<&'static str>,
+    alert: &NSAlert,
+    field: Option<&NSTextField>,
+    web: &WKWebView,
+    finish: impl FnOnce(NSModalResponse) + 'static,
+) {
     if testing() {
         ASKED.with_borrow_mut(|asked| asked.push(alert.messageText().to_string()));
         finish(0);
         return;
     }
+    let serial = NEXT_PENDING.with(|next| {
+        let serial = next.get().wrapping_add(1);
+        next.set(serial);
+        serial
+    });
     let once = Cell::new(Some(finish));
     let block = RcBlock::new(move |answer: NSModalResponse| {
+        PENDING.with_borrow_mut(|all| all.retain(|pending| pending.serial != serial));
         if let Some(finish) = once.take() {
             finish(answer);
         }
     });
     match web.window() {
-        Some(window) => alert.beginSheetModalForWindow_completionHandler(&window, Some(&block)),
+        Some(window) => {
+            alert.beginSheetModalForWindow_completionHandler(&window, Some(&block));
+            let Some(kind) = kind else {
+                return;
+            };
+            let sheet = alert.window();
+            let parent = window;
+            let buttons = alert.buttons().count();
+            let field = field.map(Message::retain);
+            PENDING.with_borrow_mut(|all| {
+                all.push(Pending {
+                    serial,
+                    kind,
+                    message: alert.messageText().to_string(),
+                    buttons,
+                    field,
+                    settle: Box::new(move |answer| {
+                        parent.endSheet_returnCode(&sheet, answer);
+                    }),
+                });
+            });
+        }
         None => block.call((alert.runModal(),)),
     }
+}
+
+/// The questions waiting on a sheet now, as the bench lists them.
+pub fn pending() -> Value {
+    PENDING.with_borrow(|all| {
+        json!({
+            "pending": all
+                .iter()
+                .map(|pending| json!({
+                    "id": pending.serial.to_string(),
+                    "kind": pending.kind,
+                    "message": pending.message,
+                    "buttons": pending.buttons,
+                    "field": pending.field.is_some(),
+                }))
+                .collect::<Vec<_>>()
+        })
+    })
+}
+
+/// `tap dialog`: the page's waiting questions, and answering them from outside the
+/// window. With `action` `accept` or `dismiss` (and optional `id` and `text` for a
+/// prompt's field), answers one; without an action, lists them.
+pub fn bench(request: &Value) -> Value {
+    let Some(action) = request.get("action").and_then(Value::as_str) else {
+        return pending();
+    };
+    let wanted = request.get("id").and_then(|id| {
+        id.as_str()
+            .map(str::to_owned)
+            .or_else(|| id.as_number().map(ToString::to_string))
+    });
+    let text = request
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let taken = PENDING.with_borrow_mut(|all| {
+        let index = wanted.as_deref().map_or_else(
+            || (!all.is_empty()).then_some(0),
+            |id| {
+                all.iter()
+                    .position(|pending| pending.serial.to_string() == id)
+            },
+        );
+        index.map(|index| all.remove(index))
+    });
+    let Some(pending) = taken else {
+        return json!({ "error": "no dialog is waiting" });
+    };
+    let dismiss = action == "dismiss";
+    let response = if dismiss && pending.buttons > 1 {
+        NSAlertSecondButtonReturn
+    } else {
+        NSAlertFirstButtonReturn
+    };
+    if let Some(field) = &pending.field
+        && !text.is_empty()
+    {
+        field.setStringValue(&NSString::from_str(&text));
+    }
+    let said = json!({
+        "id": pending.serial.to_string(),
+        "kind": pending.kind,
+        "message": pending.message,
+        "response": if dismiss && pending.buttons > 1 { "dismiss" } else { "accept" },
+    });
+    (pending.settle)(response);
+    said
 }
 
 /// `alert()`.
@@ -167,7 +286,7 @@ pub fn alert_panel(
         move || {
             let alert = alert(MainThreadMarker::from(&*web), &frame, &message);
             alert.addButtonWithTitle(&NSString::from_str("OK"));
-            show(&alert, &web, move |_| handler.call(()));
+            show(Some("alert"), &alert, None, &web, move |_| handler.call(()));
         },
         move || again.call(()),
     );
@@ -189,7 +308,7 @@ pub fn confirm_panel(
             let alert = alert(MainThreadMarker::from(&*web), &frame, &message);
             alert.addButtonWithTitle(&NSString::from_str("OK"));
             alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-            show(&alert, &web, move |answer| {
+            show(Some("confirm"), &alert, None, &web, move |answer| {
                 handler.call((Bool::new(answer == NSAlertFirstButtonReturn),));
             });
         },
@@ -223,14 +342,21 @@ pub fn prompt_panel(
             ));
             alert.setAccessoryView(Some(&field));
             alert.window().setInitialFirstResponder(Some(&field));
-            show(&alert, &web, move |answer| {
-                if answer == NSAlertFirstButtonReturn {
-                    let text = field.stringValue();
-                    handler.call((Retained::as_ptr(&text).cast_mut(),));
-                } else {
-                    handler.call((ptr::null_mut(),));
-                }
-            });
+            let prompt_field = field.clone();
+            show(
+                Some("prompt"),
+                &alert,
+                Some(&prompt_field),
+                &web,
+                move |answer| {
+                    if answer == NSAlertFirstButtonReturn {
+                        let text = field.stringValue();
+                        handler.call((Retained::as_ptr(&text).cast_mut(),));
+                    } else {
+                        handler.call((ptr::null_mut(),));
+                    }
+                },
+            );
         },
         move || again.call((ptr::null_mut(),)),
     );
@@ -423,7 +549,7 @@ pub fn challenge(
             holder.addSubview(&password);
             alert.setAccessoryView(Some(&holder));
             alert.window().setInitialFirstResponder(Some(&name));
-            show(&alert, &web, move |answer| {
+            show(None, &alert, None, &web, move |answer| {
                 if answer != NSAlertFirstButtonReturn {
                     handler.call((
                         NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,

@@ -70,6 +70,8 @@ function name(element) {
 
 function describe(element, index) {
     const item = { ref: "e" + (index + 1), role: role(element), name: name(element) };
+    const box = element.getBoundingClientRect();
+    item.rect = [box.x, box.y, box.width, box.height];
     const tag = element.tagName.toLowerCase();
     if (tag === "a") item.href = element.href;
     if (tag === "input" || tag === "textarea" || tag === "select") {
@@ -102,6 +104,7 @@ if (verb === "snapshot") {
         title: document.title,
         controls: refs.map(describe),
         more: Math.max(0, visible.length - LIMIT),
+        viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio, x: scrollX, y: scrollY },
         // The hello script's mark for this document (agent-hello.js): Tap drops
         // a subframe's answer wearing another document's.
         token: globalThis.__tapAgentToken ?? null,

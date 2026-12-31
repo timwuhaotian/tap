@@ -7,6 +7,32 @@ Info.plist.
 
 ## Unreleased
 
+## 0.3.32 — 2026-12-31
+
+### Added
+
+- `tap front [<id>] [--fit [<px>]] [--still]` activates Tap (waiting until it is
+  actually in front) and shows the tab, optionally fitting the window so a 1280-wide
+  screenshot is 1:1 and putting animations in place at once.
+- `tap screenshot <id> [<path>]` writes the whole page as a PNG, without Screen
+  Recording and without the tab being in front.
+- `tap window` and `tap layout` report the window's screen frame, the page's
+  rectangle in the window, scale and zoom, and every drawn control (helm, star,
+  bookmarks, downloads, field, tabs, groups, plus) in window points.
+- `tap snapshot --json` carries each control's `rect` (CSS pixels) and the page's
+  `viewport`; headless agents can now map controls to coordinates.
+- `tap back <id>`, `tap forward <id>`, `tap reload <id>`, `tap command <name>`,
+  `tap field <text> [--go]`, `tap downloads`, `tap dialog [accept|dismiss] [<text>]`
+  and `tap bench '<json>'` expose the native bench verbs already in Tap.
+- Tap's drawn chrome exposes accessibility elements: each tab as a pressable radio
+  button (title, URL help, selected state), group headings, the New Tab button and
+  the address as an editable text field; chrome buttons get explicit accessibility
+  labels.
+- `TapPageView` accepts the first mouse click, so a click on a page in an inactive
+  Tap window lands instead of only activating it.
+- The agent skill documents driving Tap by screen (Skydive): `tap front`, `tap
+  screenshot`, `tap window`/`layout`, the first-screenshot handoff and dialog sheets.
+
 ## 0.3.31 — 2026-12-30
 
 ### Fixed

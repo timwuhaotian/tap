@@ -130,9 +130,11 @@ with its own name and icon, and with fixes of its own.
 - **Coding agents browse with it.** Tap puts a `tap` command in `~/.local/bin` and a
   skill where Claude Code, Codex, Gemini and opencode look, so an agent on this Mac
   reaches for Tap when a task needs a browser: `tap open`, `tap snapshot` (the page's
-  controls, each with a ref, shadow roots and iframes included), `tap click`, `tap fill`,
-  `tap press`, `tap text`, `tap eval` (promises awaited, inside an iframe with
-  `--frame`), `tap console`. Its tabs open
+  controls, each with a ref and its rectangle, shadow roots and iframes included),
+  `tap click`, `tap fill`, `tap press`, `tap text`, `tap eval` (promises awaited,
+  inside an iframe with `--frame`), `tap console`, `tap front` (show Tap on that tab),
+  `tap screenshot` (the page as a PNG), `tap window` and `tap layout` (where the window
+  and its controls are, for screen-driven agents). Its tabs open
   behind yours,
   with your sign-ins. Settings › Let agents use Tap turns it off and takes the
   command and skill away.
@@ -207,8 +209,10 @@ trackers out of the box, and can be driven by coding agents from the terminal.
 
 **Can AI coding agents use Tap?**
 Yes. Tap installs a `tap` command (`open`, `snapshot`, `click`, `fill`, `press`,
-`text`, `eval`, `console`) and a skill for Claude Code, Codex, Gemini and
-opencode. Agent tabs open behind yours, with your sign-ins. Settings turns it off.
+`text`, `eval`, `console`, `front`, `screenshot`, `window`, `layout`, `back`,
+`forward`, `reload`, `command`, `field`, `downloads`, `dialog`) and a skill for Claude
+Code, Codex, Gemini and opencode. Agent tabs open behind yours, with your sign-ins.
+Settings turns it off.
 
 **Does Tap collect data or sync?**
 Neither. No account, no sync, no telemetry. The only request Tap makes on its own

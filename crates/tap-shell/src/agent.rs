@@ -519,6 +519,7 @@ fn merge(main: Option<&Value>, subs: &[(usize, &str, &Value)]) -> (Value, Vec<Ro
             "title": text("title"),
             "controls": controls,
             "more": more,
+            "viewport": main.and_then(|m| m.get("viewport")).cloned().unwrap_or(Value::Null),
         }),
         routes,
     )
@@ -744,10 +745,12 @@ mod tests {
         let main = json!({
             "url": "https://shop.example/", "title": "Shop",
             "controls": [control("e1", "Top")], "more": 0,
+            "viewport": { "width": 800, "height": 600, "dpr": 2, "x": 0, "y": 40 },
         });
         let login = json!({
             "url": "https://id.example/", "title": "Sign in",
             "controls": [control("e1", "Email"), control("e2", "Go")], "more": 0,
+            "viewport": { "width": 10, "height": 10, "dpr": 1, "x": 0, "y": 0 },
         });
         let (answer, routes) = merge(Some(&main), &[(0, "tok", &login)]);
         assert_eq!(
@@ -760,6 +763,11 @@ mod tests {
         );
         assert_eq!(answer["url"], json!("https://shop.example/"));
         assert_eq!(answer["more"], json!(0));
+        assert_eq!(
+            answer["viewport"]["width"],
+            json!(800),
+            "the main frame's viewport wins"
+        );
         assert_eq!(
             routes,
             vec![

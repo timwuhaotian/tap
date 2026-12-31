@@ -22,6 +22,8 @@ tap — drive Tap, this Mac's browser, from a shell or an agent
   tap tabs                      every tab: [id] title — address (* is the one in front)
   tap open <url>                a new tab behind yours; waits for the page, prints its id
   tap go <id> <url>             the tab to another address, and waits
+  tap front [<id>] [--fit [<pixels>]] [--still]
+                                  shows Tap in front, on the tab (default: the one in front)
   tap snapshot <id>             the page's controls, each with a ref: [e3] button \"Sign in\"
   tap click <id> <ref>          clicks a control from the last snapshot
   tap fill <id> <ref> <text>    types text into a field (or picks a list's option)
@@ -32,8 +34,21 @@ tap — drive Tap, this Mac's browser, from a shell or an agent
        [--frame <part>]         … run inside the iframe whose address holds <part>
   tap console <id>              the tab's console: what its scripts threw
   tap wait <id> [<seconds>]     until the tab has loaded
-  tap select <id>               brings the tab to the front, to show it to the person
+  tap select <id>               makes the tab the one in front (doesn't raise Tap)
   tap close <id>                closes the tab
+  tap screenshot <id> [<path>]  the page's whole picture as PNG; prints the file's path
+  tap window                    the window's frame on screen, the page's place in it, scale
+  tap layout                    every drawn control with its place in the window
+  tap state                     the tab in front, the field, dialogs and the window at once
+  tap back <id>                 the tab back one page, and waits
+  tap forward <id>              the tab forward one page, and waits
+  tap reload <id>               the tab reloaded, and waits
+  tap command <name>            a menu command (settings, find, findNext, newTab, …)
+  tap field <text> [--go]       types into the address field; --go presses Return
+  tap downloads                 what has come down and what is coming in
+  tap dialog [accept|dismiss] [<text>]
+                                  the page's waiting questions, or answers the first one
+  tap bench '<json>'            one raw bench request, as JSON
 
   --json   the bench's answers as they come, one JSON object per line
 
@@ -47,6 +62,11 @@ enum Command {
     Tabs,
     Open(String),
     Go(String, String),
+    Front {
+        id: Option<String>,
+        fit: Option<f64>,
+        still: bool,
+    },
     Snapshot(String),
     Act {
         id: String,
@@ -65,6 +85,27 @@ enum Command {
     Wait(String, f64),
     Select(String),
     Close(String),
+    Screenshot {
+        id: String,
+        path: Option<String>,
+    },
+    Window,
+    Layout,
+    State,
+    Back(String),
+    Forward(String),
+    Reload(String),
+    Menu(String),
+    Field {
+        text: String,
+        go: bool,
+    },
+    Downloads,
+    Dialog {
+        action: Option<String>,
+        text: String,
+    },
+    Bench(Value),
 }
 
 /// Whether these arguments are for the CLI rather than the app: AppKit and Xcode hand an
@@ -76,6 +117,7 @@ pub fn wanted(args: &[String]) -> bool {
     })
 }
 
+#[allow(clippy::too_many_lines)] // one arm per command
 fn parse(args: &[String]) -> Result<Command, String> {
     let words: Vec<&str> = args
         .iter()
@@ -101,6 +143,30 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "go" => {
             need(2, "go <id> <url>")?;
             Command::Go(word(1), word(2))
+        }
+        "front" => {
+            let mut id = None;
+            let mut fit = None;
+            let mut still = false;
+            let mut at = 1;
+            while at < words.len() {
+                match words[at] {
+                    "--still" => {
+                        still = true;
+                        at += 1;
+                    }
+                    "--fit" => {
+                        let pixels = words.get(at + 1).and_then(|s| s.parse::<f64>().ok());
+                        fit = Some(pixels.unwrap_or(1280.0));
+                        at += if pixels.is_some() { 2 } else { 1 };
+                    }
+                    other => {
+                        id = Some(other.to_owned());
+                        at += 1;
+                    }
+                }
+            }
+            Command::Front { id, fit, still }
         }
         "snapshot" => {
             need(1, "snapshot <id>")?;
@@ -169,6 +235,70 @@ fn parse(args: &[String]) -> Result<Command, String> {
             need(1, "close <id>")?;
             Command::Close(word(1))
         }
+        "screenshot" => {
+            need(1, "screenshot <id> [<path>]")?;
+            Command::Screenshot {
+                id: word(1),
+                path: (!word(2).is_empty()).then(|| rest(2)),
+            }
+        }
+        "window" => Command::Window,
+        "layout" => Command::Layout,
+        "state" => Command::State,
+        "back" => {
+            need(1, "back <id>")?;
+            Command::Back(word(1))
+        }
+        "forward" => {
+            need(1, "forward <id>")?;
+            Command::Forward(word(1))
+        }
+        "reload" => {
+            need(1, "reload <id>")?;
+            Command::Reload(word(1))
+        }
+        "command" => {
+            need(1, "command <name>")?;
+            Command::Menu(word(1))
+        }
+        "field" => {
+            let go = words.contains(&"--go");
+            let text: Vec<&str> = words
+                .iter()
+                .skip(1)
+                .copied()
+                .filter(|w| *w != "--go")
+                .collect();
+            if text.is_empty() {
+                return Err("usage: tap field <text> [--go]".to_owned());
+            }
+            Command::Field {
+                text: text.join(" "),
+                go,
+            }
+        }
+        "downloads" => Command::Downloads,
+        "dialog" => {
+            let action = words.get(1).map(|w| (*w).to_owned());
+            if let Some(other) = action.as_deref()
+                && !matches!(other, "accept" | "dismiss")
+            {
+                return Err(format!("tap dialog: \"{other}\" is not accept or dismiss"));
+            }
+            Command::Dialog {
+                action,
+                text: rest(2),
+            }
+        }
+        "bench" => {
+            need(1, "bench '<json>'")?;
+            let request: Value = serde_json::from_str(&rest(1))
+                .map_err(|error| format!("tap bench: not JSON: {error}"))?;
+            if !request.is_object() {
+                return Err("tap bench: the request must be a JSON object".to_owned());
+            }
+            Command::Bench(request)
+        }
         other => return Err(format!("tap: no command \"{other}\" (tap help lists them)")),
     })
 }
@@ -180,6 +310,16 @@ fn request(command: &Command) -> Value {
         Command::Tabs => json!({ "do": "tabs" }),
         Command::Open(url) => json!({ "do": "open", "url": url }),
         Command::Go(id, url) => json!({ "do": "go", "id": id, "url": url }),
+        Command::Front { fit, still, .. } => {
+            let mut request = json!({ "do": "front" });
+            if let Some(fit) = fit {
+                request["fit"] = json!(fit);
+            }
+            if *still {
+                request["still"] = json!(true);
+            }
+            request
+        }
         Command::Snapshot(id) => json!({ "do": "snapshot", "id": id }),
         Command::Act {
             id,
@@ -199,6 +339,33 @@ fn request(command: &Command) -> Value {
         Command::Wait(id, seconds) => json!({ "do": "wait", "id": id, "seconds": seconds }),
         Command::Select(id) => json!({ "do": "select", "id": id }),
         Command::Close(id) => json!({ "do": "close", "id": id }),
+        Command::Screenshot { id, path } => {
+            let mut request = json!({ "do": "screenshot", "id": id });
+            if let Some(path) = path {
+                request["path"] = json!(path);
+            }
+            request
+        }
+        Command::Window => json!({ "do": "window" }),
+        Command::Layout => json!({ "do": "layout" }),
+        Command::State => json!({ "do": "status" }),
+        Command::Back(id) => json!({ "do": "back", "id": id }),
+        Command::Forward(id) => json!({ "do": "forward", "id": id }),
+        Command::Reload(id) => json!({ "do": "reload", "id": id }),
+        Command::Menu(name) => json!({ "do": "command", "name": name }),
+        Command::Field { text, go } => json!({ "do": "field", "text": text, "go": go }),
+        Command::Downloads => json!({ "do": "downloads" }),
+        Command::Dialog { action, text } => {
+            let mut request = json!({ "do": "dialog" });
+            if let Some(action) = action {
+                request["action"] = json!(action);
+            }
+            if !text.is_empty() {
+                request["text"] = json!(text);
+            }
+            request
+        }
+        Command::Bench(request) => request.clone(),
     }
 }
 
@@ -206,8 +373,15 @@ fn request(command: &Command) -> Value {
 fn loads(command: &Command, answer: &Value) -> Option<String> {
     match command {
         Command::Open(_) => answer.get("id").and_then(Value::as_str).map(str::to_owned),
-        Command::Go(id, _) => Some(id.clone()),
+        Command::Go(id, _) | Command::Back(id) | Command::Forward(id) | Command::Reload(id) => {
+            Some(id.clone())
+        }
         Command::Act { id, action, .. } if *action != "fill" => Some(id.clone()),
+        Command::Field { go: true, .. } => answer
+            .get("tab")
+            .and_then(|tab| tab.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         _ => None,
     }
 }
@@ -275,7 +449,46 @@ fn control_line(control: &Value) -> String {
     line
 }
 
+/// One number as text: whole points without a trailing `.0`, fractions to one place.
+fn number_of(value: &Value) -> String {
+    let number = value.as_f64().unwrap_or(0.0);
+    if (number - number.round()).abs() < 0.05 {
+        format!("{:.0}", number.round())
+    } else {
+        format!("{number:.1}")
+    }
+}
+
+/// `[x, y, width, height]` as `x,y wxh`, in points from the top left.
+fn rect_text(value: Option<&Value>) -> String {
+    let Some(list) = value.and_then(Value::as_array) else {
+        return "?".to_owned();
+    };
+    let at = |index: usize| list.get(index).map_or_else(|| "?".to_owned(), number_of);
+    format!("{},{} {}x{}", at(0), at(1), at(2), at(3))
+}
+
+fn window_line(answer: &Value) -> String {
+    let front = if answer.get("frontmost").and_then(Value::as_bool) == Some(true) {
+        "frontmost"
+    } else {
+        "behind"
+    };
+    let mut line = format!("window {} {front}", rect_text(answer.get("window")));
+    if let Some(page) = answer.get("page").filter(|p| !p.is_null()) {
+        let scale = answer.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
+        let zoom = answer.get("zoom").and_then(Value::as_f64).unwrap_or(1.0);
+        let _ = write!(
+            line,
+            "\npage {} scale {scale} zoom {zoom}",
+            rect_text(Some(page))
+        );
+    }
+    line
+}
+
 /// The answer as an agent reads it.
+#[allow(clippy::too_many_lines)] // one arm per command
 fn render(command: &Command, answer: &Value) -> String {
     match command {
         Command::Tabs => answer
@@ -310,6 +523,172 @@ fn render(command: &Command, answer: &Value) -> String {
             .map(ToString::to_string)
             .unwrap_or_default(),
         Command::Close(_) => "closed".to_owned(),
+        Command::Screenshot { .. } => text(answer, "path"),
+        Command::Window => window_line(answer),
+        Command::State => {
+            let mut lines = Vec::new();
+            if let Some(tab) = answer.get("tab").filter(|t| !t.is_null()) {
+                lines.push(tab_line(tab));
+            } else {
+                lines.push("(no tab)".to_owned());
+            }
+            if answer.get("editing").and_then(Value::as_bool) == Some(true) {
+                lines.push(format!("editing: \"{}\"", text(answer, "typed")));
+            } else {
+                lines.push("editing: none".to_owned());
+            }
+            let pending = answer
+                .get("dialogs")
+                .and_then(|dialogs| dialogs.get("pending"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            lines.push(format!("dialogs: {pending}"));
+            if let Some(window) = answer.get("window") {
+                lines.push(window_line(window));
+            }
+            lines.join("\n")
+        }
+        Command::Front { .. } => {
+            let mut lines = Vec::new();
+            if let Some(tab) = answer.get("tab") {
+                lines.push(tab_line(tab));
+            }
+            lines.push(window_line(answer));
+            lines.join("\n")
+        }
+        Command::Layout => {
+            let mut lines = vec![window_line(answer)];
+            for slot in answer
+                .get("slots")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let title = text(slot, "title");
+                let mut line = match text(slot, "kind").as_str() {
+                    "group" => format!("group \"{title}\" {}", rect_text(slot.get("rect"))),
+                    _ => format!(
+                        "tab [{}] \"{title}\" {}",
+                        text(slot, "id"),
+                        rect_text(slot.get("rect"))
+                    ),
+                };
+                if slot.get("active").and_then(Value::as_bool) == Some(true) {
+                    line.push_str(" active");
+                }
+                if let Some(folded) = slot.get("folded").and_then(Value::as_bool) {
+                    line.push_str(if folded { " folded" } else { " open" });
+                }
+                if let Some(close) = slot.get("close").filter(|c| !c.is_null()) {
+                    let _ = write!(line, " close {}", rect_text(Some(close)));
+                }
+                lines.push(line);
+            }
+            if let Some(plus) = answer.get("plus").filter(|p| !p.is_null()) {
+                lines.push(format!("plus {}", rect_text(Some(plus))));
+            }
+            let places = [
+                ("back", answer.get("helm").and_then(|h| h.get("back"))),
+                ("forward", answer.get("helm").and_then(|h| h.get("forward"))),
+                ("reload", answer.get("helm").and_then(|h| h.get("reload"))),
+                ("star", answer.get("buttons").and_then(|b| b.get("star"))),
+                (
+                    "bookmarks",
+                    answer.get("buttons").and_then(|b| b.get("bookmarks")),
+                ),
+                (
+                    "downloads",
+                    answer.get("buttons").and_then(|b| b.get("downloads")),
+                ),
+            ];
+            for (name, rect) in places {
+                lines.push(format!("{name} {}", rect_text(rect)));
+            }
+            if let Some(field) = answer.get("field").filter(|f| !f.is_null()) {
+                lines.push(format!("field {}", rect_text(Some(field))));
+            }
+            lines.join("\n")
+        }
+        Command::Back(_)
+        | Command::Forward(_)
+        | Command::Reload(_)
+        | Command::Wait(..)
+        | Command::Help
+        | Command::Open(_)
+        | Command::Go(..)
+        | Command::Select(_) => tab_line(answer),
+        Command::Menu(name) => format!("ran {name}"),
+        Command::Field { go, .. } => {
+            if *go {
+                answer
+                    .get("tab")
+                    .map_or_else(|| format!("field \"{}\"", text(answer, "field")), tab_line)
+            } else {
+                format!("field \"{}\"", text(answer, "field"))
+            }
+        }
+        Command::Downloads => {
+            let done: Vec<&str> = answer
+                .get("done")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let going = answer.get("going").and_then(Value::as_u64).unwrap_or(0);
+            let mut lines = Vec::new();
+            if !done.is_empty() {
+                lines.push(format!("done: {}", done.join("\n")));
+            }
+            lines.push(format!("going: {going}"));
+            if let Some(detail) = answer.get("detail").filter(|d| !d.is_null()) {
+                lines.push(format!(
+                    "detail: {}",
+                    detail
+                        .as_str()
+                        .map_or_else(|| detail.to_string(), str::to_owned)
+                ));
+            }
+            lines.join("\n")
+        }
+        Command::Dialog { .. } => {
+            if let Some(pending) = answer.get("pending").and_then(Value::as_array) {
+                if pending.is_empty() {
+                    "no dialog is waiting".to_owned()
+                } else {
+                    pending
+                        .iter()
+                        .map(|dialog| {
+                            format!(
+                                "[{}] {} \"{}\" ({} buttons{})",
+                                text(dialog, "id"),
+                                text(dialog, "kind"),
+                                text(dialog, "message"),
+                                dialog.get("buttons").and_then(Value::as_u64).unwrap_or(0),
+                                if dialog.get("field").and_then(Value::as_bool) == Some(true) {
+                                    ", field"
+                                } else {
+                                    ""
+                                }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            } else if let Some(answered) = answer
+                .get("answered")
+                .or_else(|| answer.get("kind").map(|_| answer))
+            {
+                format!(
+                    "answered {} \"{}\"",
+                    text(answered, "kind"),
+                    text(answered, "message")
+                )
+            } else {
+                answer.to_string()
+            }
+        }
+        Command::Bench(_) => {
+            serde_json::to_string_pretty(answer).unwrap_or_else(|_| answer.to_string())
+        }
         Command::Act { action, .. } => {
             let control = answer
                 .get("clicked")
@@ -329,11 +708,6 @@ fn render(command: &Command, answer: &Value) -> String {
             }
             line
         }
-        Command::Help
-        | Command::Open(_)
-        | Command::Go(..)
-        | Command::Wait(..)
-        | Command::Select(_) => tab_line(answer.get("tab").unwrap_or(answer)),
     }
 }
 
@@ -387,7 +761,10 @@ fn reach() -> Result<(), String> {
 fn after_wait(command: &Command, mut answer: Value, waited: Value) -> Value {
     if waited.get("error").is_some() {
         waited
-    } else if matches!(command, Command::Act { .. }) {
+    } else if matches!(
+        command,
+        Command::Act { .. } | Command::Field { go: true, .. }
+    ) {
         answer["tab"] = waited;
         answer
     } else {
@@ -413,6 +790,31 @@ pub fn run(args: &[String]) -> ExitCode {
         eprintln!("{message}");
         return ExitCode::FAILURE;
     }
+    // `front <id>` picks the tab first, then brings Tap in front on it.
+    let mut picked = None;
+    if let Command::Front { id: Some(id), .. } = &command {
+        match ask(&json!({ "do": "select", "id": id })) {
+            Ok(answer) if answer.get("error").is_some() => {
+                if json {
+                    println!("{answer}");
+                } else {
+                    eprintln!(
+                        "tap: {}",
+                        answer
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .map_or_else(|| answer.to_string(), str::to_owned)
+                    );
+                }
+                return ExitCode::FAILURE;
+            }
+            Ok(answer) => picked = Some(answer),
+            Err(error) => {
+                eprintln!("tap: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let mut answer = match ask(&request(&command)) {
         Ok(answer) => answer,
         Err(error) => {
@@ -420,6 +822,9 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(tab) = picked {
+        answer["tab"] = tab;
+    }
     if answer.get("error").is_none()
         && let Some(id) = loads(&command, &answer)
     {
@@ -531,6 +936,67 @@ mod tests {
     }
 
     #[test]
+    fn front_and_its_flags_become_one_request() {
+        let asked = |line: &str| parse(&args(line)).map(|c| request(&c));
+        assert_eq!(
+            parse(&args("front")),
+            Ok(Command::Front {
+                id: None,
+                fit: None,
+                still: false
+            })
+        );
+        assert_eq!(
+            asked("front 7 --fit 1280 --still"),
+            Ok(json!({ "do": "front", "fit": 1280.0, "still": true }))
+        );
+        assert_eq!(
+            asked("front --fit"),
+            Ok(json!({ "do": "front", "fit": 1280.0 }))
+        );
+    }
+
+    #[test]
+    fn new_verbs_become_the_bench_s_requests() {
+        let asked = |line: &str| parse(&args(line)).map(|c| request(&c));
+        assert_eq!(
+            asked("screenshot 7 /tmp/page.png"),
+            Ok(json!({ "do": "screenshot", "id": "7", "path": "/tmp/page.png" }))
+        );
+        assert_eq!(
+            asked("screenshot 7"),
+            Ok(json!({ "do": "screenshot", "id": "7" }))
+        );
+        assert_eq!(asked("window"), Ok(json!({ "do": "window" })));
+        assert_eq!(asked("layout"), Ok(json!({ "do": "layout" })));
+        assert_eq!(asked("state"), Ok(json!({ "do": "status" })));
+        assert_eq!(asked("back 7"), Ok(json!({ "do": "back", "id": "7" })));
+        assert_eq!(
+            asked("forward 7"),
+            Ok(json!({ "do": "forward", "id": "7" }))
+        );
+        assert_eq!(asked("reload 7"), Ok(json!({ "do": "reload", "id": "7" })));
+        assert_eq!(
+            asked("command settings"),
+            Ok(json!({ "do": "command", "name": "settings" }))
+        );
+        assert_eq!(
+            asked("field hello world --go"),
+            Ok(json!({ "do": "field", "text": "hello world", "go": true }))
+        );
+        assert_eq!(asked("downloads"), Ok(json!({ "do": "downloads" })));
+        assert_eq!(asked("dialog"), Ok(json!({ "do": "dialog" })));
+        assert_eq!(
+            asked("dialog accept my answer"),
+            Ok(json!({ "do": "dialog", "action": "accept", "text": "my answer" }))
+        );
+        assert_eq!(
+            asked("bench {\"do\":\"tabs\"}"),
+            Ok(json!({ "do": "tabs" }))
+        );
+    }
+
+    #[test]
     fn only_what_may_load_a_page_is_waited_on() {
         let open = Command::Open("x".to_owned());
         assert_eq!(loads(&open, &json!({ "id": "4" })), Some("4".to_owned()));
@@ -542,6 +1008,21 @@ mod tests {
             Some("4".to_owned())
         );
         assert_eq!(loads(&Command::Snapshot("4".to_owned()), &json!({})), None);
+        assert_eq!(
+            loads(&Command::Back("4".to_owned()), &json!({})),
+            Some("4".to_owned())
+        );
+        assert_eq!(
+            loads(&Command::Reload("4".to_owned()), &json!({})),
+            Some("4".to_owned())
+        );
+        let field = parse(&args("field example.com --go")).ok();
+        assert_eq!(
+            field.and_then(|c| loads(&c, &json!({ "tab": { "id": "4" } }))),
+            Some("4".to_owned())
+        );
+        let typing = parse(&args("field example.com")).ok();
+        assert_eq!(typing.and_then(|c| loads(&c, &json!({}))), None);
     }
 
     #[test]
@@ -568,6 +1049,125 @@ mod tests {
     }
 
     #[test]
+    fn a_window_reads_as_its_frame_and_the_page_s_place() {
+        let answer = json!({
+            "window": [0, 30, 1920, 1050], "frontmost": true, "scale": 2,
+            "page": [0, 90, 1920, 960], "zoom": 1,
+        });
+        assert_eq!(
+            render(&Command::Window, &answer),
+            "window 0,30 1920x1050 frontmost\npage 0,90 1920x960 scale 2 zoom 1"
+        );
+    }
+
+    #[test]
+    fn a_layout_lists_tabs_buttons_and_the_plus() {
+        let answer = json!({
+            "window": [0, 30, 1920, 1050], "frontmost": true, "scale": 2,
+            "page": [0, 90, 1920, 960], "zoom": 1,
+            "slots": [
+                { "kind": "group", "title": "Work", "rect": [100, 11, 60, 30], "folded": false },
+                { "kind": "tab", "id": "7", "title": "Docs", "rect": [162, 11, 186, 30],
+                  "active": true, "close": [330, 17, 18, 18] },
+            ],
+            "plus": [350, 11, 30, 30],
+            "helm": { "back": [8, 58, 26, 26], "forward": [36, 58, 26, 26], "reload": [64, 58, 26, 26] },
+            "buttons": { "star": [1886, 60, 20, 20], "bookmarks": [1862, 60, 20, 20], "downloads": [1884, 17, 26, 26] },
+            "field": null,
+        });
+        assert_eq!(
+            render(&Command::Layout, &answer),
+            "window 0,30 1920x1050 frontmost\n\
+             page 0,90 1920x960 scale 2 zoom 1\n\
+             group \"Work\" 100,11 60x30 open\n\
+             tab [7] \"Docs\" 162,11 186x30 active close 330,17 18x18\n\
+             plus 350,11 30x30\n\
+             back 8,58 26x26\n\
+             forward 36,58 26x26\n\
+             reload 64,58 26x26\n\
+             star 1886,60 20x20\n\
+             bookmarks 1862,60 20x20\n\
+             downloads 1884,17 26x26"
+        );
+    }
+
+    #[test]
+    fn state_answers_the_tab_the_field_dialogs_and_the_window() {
+        let answer = json!({
+            "active": "7",
+            "tab": { "id": "7", "label": "Docs", "url": "https://example.com/", "active": true },
+            "tabs": 2, "editing": true, "typed": "cm1", "loading": false,
+            "window": { "window": [0, 30, 1920, 1050], "frontmost": true, "scale": 2,
+                        "page": [0, 90, 1920, 960], "zoom": 1 },
+            "dialogs": { "pending": [] },
+        });
+        assert_eq!(
+            render(&Command::State, &answer),
+            "[7]* Docs — https://example.com/\nediting: \"cm1\"\ndialogs: 0\nwindow 0,30 1920x1050 frontmost\npage 0,90 1920x960 scale 2 zoom 1"
+        );
+    }
+
+    #[test]
+    fn front_prints_the_tab_it_picked_and_the_window() {
+        let answer = json!({
+            "window": [0, 30, 1920, 1050], "frontmost": true, "scale": 2,
+            "page": [0, 90, 1920, 960], "zoom": 1,
+            "tab": { "id": "7", "label": "Docs", "url": "https://example.com/", "active": true },
+        });
+        assert_eq!(
+            render(
+                &Command::Front {
+                    id: Some("7".to_owned()),
+                    fit: None,
+                    still: false
+                },
+                &answer
+            ),
+            "[7]* Docs — https://example.com/\nwindow 0,30 1920x1050 frontmost\npage 0,90 1920x960 scale 2 zoom 1"
+        );
+    }
+
+    #[test]
+    fn a_dialog_list_or_answer_reads_plainly() {
+        let waiting = json!({ "pending": [
+            { "id": "1", "kind": "confirm", "message": "Delete?", "buttons": 2, "field": false },
+        ]});
+        assert_eq!(
+            render(
+                &Command::Dialog {
+                    action: None,
+                    text: String::new()
+                },
+                &waiting
+            ),
+            "[1] confirm \"Delete?\" (2 buttons)"
+        );
+        let answered = json!({
+            "id": "1", "kind": "confirm", "message": "Delete?", "response": "accept"
+        });
+        assert_eq!(
+            render(
+                &Command::Dialog {
+                    action: Some("accept".to_owned()),
+                    text: String::new()
+                },
+                &answered
+            ),
+            "answered confirm \"Delete?\""
+        );
+        assert_eq!(
+            render(
+                &Command::Dialog {
+                    action: None,
+                    text: String::new()
+                },
+                &json!({ "pending": [] })
+            ),
+            "no dialog is waiting"
+        );
+    }
+
+    #[test]
     fn a_failed_wait_replaces_the_answer_so_it_fails() {
         let click = parse(&args("click 4 e1")).unwrap();
         let answer = json!({ "clicked": {} });
@@ -588,6 +1188,11 @@ mod tests {
         );
         let go = Command::Go("4".to_owned(), "https://example.com/".to_owned());
         assert_eq!(after_wait(&go, answer, waited.clone()), waited);
+        let field = parse(&args("field x --go")).unwrap();
+        assert_eq!(
+            after_wait(&field, json!({ "field": "x" }), waited),
+            json!({ "field": "x", "tab": { "tab": {} } })
+        );
     }
 
     #[test]

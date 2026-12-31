@@ -12,7 +12,7 @@ use objc2::{
     runtime::{AnyObject, NSObject, NSObjectProtocol},
     sel,
 };
-use objc2_app_kit::{NSEvent, NSImage, NSResponder, NSView};
+use objc2_app_kit::{NSAccessibility, NSEvent, NSImage, NSResponder, NSView};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CADisplayLink;
 use tap_core::{bookmarks::Entry, location};
@@ -98,6 +98,7 @@ fn button(
     };
     button.setBordered(false);
     button.setToolTip(Some(&NSString::from_str(name)));
+    button.setAccessibilityLabel(Some(&NSString::from_str(name)));
     button
 }
 

@@ -94,10 +94,21 @@ impl Curve {
     }
 }
 
+/// System Settings › Accessibility › Reduce motion, or the agent `tap front --still`
+/// switch, which puts every motion in place at once while a screenshot-driven agent
+/// looks at Tap.
+static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns every motion instant (or back to what the Mac asks for).
+pub fn set_still(still: bool) {
+    STILL.store(still, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// System Settings › Accessibility › Reduce motion.
 #[must_use]
 pub fn reduced() -> bool {
-    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    STILL.load(std::sync::atomic::Ordering::Relaxed)
+        || NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 /// Settings › Reduce animations in Low Power Mode, while the Mac saves power: Low

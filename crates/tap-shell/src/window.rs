@@ -17,11 +17,11 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath, NSButton,
-    NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSFont, NSImage, NSPasteboard,
-    NSPasteboardTypeString, NSResponder, NSText, NSTextField, NSTextFieldDelegate,
-    NSTextInputClient, NSTextView, NSView, NSViewFrameDidChangeNotification, NSWindow,
-    NSWindowButton, NSWindowDelegate, NSWindowDidBecomeKeyNotification,
+    NSAccessibility, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezierPath,
+    NSButton, NSControlTextEditingDelegate, NSEvent, NSFocusRingType, NSFont, NSImage,
+    NSPasteboard, NSPasteboardTypeString, NSResponder, NSScreen, NSText, NSTextField,
+    NSTextFieldDelegate, NSTextInputClient, NSTextView, NSView, NSViewFrameDidChangeNotification,
+    NSWindow, NSWindowButton, NSWindowDelegate, NSWindowDidBecomeKeyNotification,
     NSWindowDidEndLiveResizeNotification, NSWindowDidExitFullScreenNotification,
     NSWindowDidResignKeyNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
     NSWindowTitleVisibility,
@@ -33,7 +33,7 @@ use objc2_foundation::{
     NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 use objc2_web_kit::{WKFullscreenState, WKWebView};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tap_core::{
     address,
     browser::{Browser, BrowserFields, Editing, TabFields, TabId},
@@ -600,6 +600,7 @@ pub fn update(dirty: BrowserFields, tabs: &[(TabId, TabFields)], view: &View) {
             ) {
                 views.helm[2].setImage(Some(&image));
             }
+            views.helm[2].setAccessibilityLabel(Some(&NSString::from_str(name)));
         }
         if views.title.borrow().as_str() != view.title {
             views.window.setTitle(&NSString::from_str(&view.title));
@@ -1950,6 +1951,176 @@ pub fn bring_forward() {
         }
         views.window.makeKeyAndOrderFront(None);
     });
+}
+
+/// The main window's frame in screen points from the top left, as screen tools
+/// (`CGWindowList`, Skydive) see it: `[x, y, width, height]`.
+pub fn screen_frame() -> Option<[f64; 4]> {
+    let mtm = MainThreadMarker::new()?;
+    with_views(|views| {
+        let frame = views.window.frame();
+        let height = NSScreen::screens(mtm)
+            .firstObject()
+            .map_or(0.0, |screen| screen.frame().size.height);
+        [
+            frame.origin.x,
+            height - frame.origin.y - frame.size.height,
+            frame.size.width,
+            frame.size.height,
+        ]
+    })
+}
+
+/// Whether Tap is the app in front.
+pub fn frontmost() -> bool {
+    MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive())
+}
+
+/// A rectangle in `view`'s own points, converted to Cocoa screen coordinates (the
+/// bottom-left origin accessibility frames use).
+pub fn screen_rect(view: &NSView, rect: NSRect) -> NSRect {
+    let Some(window) = view.window() else {
+        return NSRect::ZERO;
+    };
+    let in_window = view.convertRect_toView(rect, None);
+    window.convertRectToScreen(in_window)
+}
+
+/// Fits the window inside `max` points on its longest side, keeping its top left where
+/// it is, so a screenshot capped at that size is drawn 1:1. Answers the new screen frame.
+pub fn fit(max: f64) -> Option<[f64; 4]> {
+    with_views(|views| {
+        let frame = views.window.frame();
+        let longest = frame.size.width.max(frame.size.height);
+        if max > 0.0 && longest > max {
+            let scale = max / longest;
+            let size = NSSize::new(
+                (frame.size.width * scale).max(560.0),
+                (frame.size.height * scale).max(360.0),
+            );
+            let fitted = NSRect::new(
+                NSPoint::new(
+                    frame.origin.x,
+                    frame.origin.y + frame.size.height - size.height,
+                ),
+                size,
+            );
+            views.window.setFrame_display(fitted, true);
+        }
+    });
+    screen_frame()
+}
+
+/// A view's frame as `[x, y, width, height]` in the window's content, from its top left.
+fn in_content(view: &NSView, root: &NSView) -> [f64; 4] {
+    let rect = view.convertRect_toView(view.bounds(), Some(root));
+    [
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ]
+}
+
+/// Where the window, the page and the controls around it are, for an agent driving
+/// Tap by coordinates: the window's screen frame (top left), the page's rectangle in
+/// the window, and whether Tap is in front.
+pub fn window_info() -> Value {
+    with_views(|views| {
+        let Some(root) = views.window.contentView() else {
+            return json!({});
+        };
+        let Some(window) = screen_frame() else {
+            return json!({});
+        };
+        let web = rt::read(Browser::active).flatten().and_then(web::existing);
+        let page = web.as_ref().map_or_else(
+            || in_content(&views.stage, &root),
+            |web| in_content(web.as_ref(), &root),
+        );
+        let zoom = web.as_ref().map_or(1.0, |web| {
+            // SAFETY: plain property reads on a live web view.
+            let zoom = unsafe { web.magnification() * web.pageZoom() };
+            if zoom > 0.0 { zoom } else { 1.0 }
+        });
+        json!({
+            "window": window,
+            "frontmost": frontmost(),
+            "scale": views.window.backingScaleFactor(),
+            "strip": in_content(&views.strip, &root),
+            "bar": (!views.bar.isHidden()).then(|| in_content(&views.bar, &root)),
+            "stage": in_content(&views.stage, &root),
+            "page": page,
+            "zoom": zoom,
+            "editing": view_has_field(views),
+        })
+    })
+    .unwrap_or_else(|| json!({}))
+}
+
+/// Every control of the drawn chrome with its place in the window (top left, points):
+/// the helm, the star, the bookmarks and downloads buttons, the field, and each tab,
+/// group heading and the plus in the row. A screenshot can then be clicked exactly.
+pub fn layout() -> Value {
+    let mut out = window_info();
+    with_views(|views| {
+        let Some(root) = views.window.contentView() else {
+            return;
+        };
+        let rect = |view: &NSView| in_content(view, &root);
+        let convert = |r: [f64; 4]| {
+            let r = views.strip.convertRect_toView(
+                NSRect::new(NSPoint::new(r[0], r[1]), NSSize::new(r[2], r[3])),
+                Some(&root),
+            );
+            [r.origin.x, r.origin.y, r.size.width, r.size.height]
+        };
+        out["helm"] = json!({
+            "back": rect(&views.helm[0]),
+            "forward": rect(&views.helm[1]),
+            "reload": rect(&views.helm[2]),
+        });
+        out["buttons"] = json!({
+            "star": rect(&views.star),
+            "bookmarks": rect(&views.list),
+            "downloads": rect(&views.fetch_door),
+        });
+        out["field"] = json!(view_has_field(views).then(|| rect(&views.field)));
+        out["address"] = address_bar::describe();
+        let (slots, plus) = crate::strip::layout_slots();
+        let slots: Vec<Value> = slots
+            .iter()
+            .map(|slot| {
+                let mut item = json!({
+                    "kind": slot.kind,
+                    "title": slot.title,
+                    "rect": convert(slot.rect),
+                });
+                if let Some(id) = slot.tab {
+                    item["id"] = json!(id.0.to_string());
+                }
+                if !slot.url.is_empty() {
+                    item["url"] = json!(slot.url);
+                }
+                if slot.active {
+                    item["active"] = json!(true);
+                }
+                if let Some(close) = slot.close {
+                    item["close"] = json!(convert(close));
+                }
+                if let Some(folded) = slot.folded {
+                    item["folded"] = json!(folded);
+                }
+                if let Some(colour) = &slot.colour {
+                    item["colour"] = json!(colour);
+                }
+                item
+            })
+            .collect();
+        out["slots"] = json!(slots);
+        out["plus"] = json!(plus.map(convert));
+    });
+    out
 }
 
 /// The window's number, for events made for it.

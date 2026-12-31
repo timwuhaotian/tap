@@ -33,28 +33,48 @@ fn fit_scale(width: f64, height: f64, backing: f64) -> f64 {
     backing.min((MOST_PIXELS / area).sqrt())
 }
 
-/// Captures `web`'s whole page and puts it on the pasteboard; a beep when there was
-/// nothing to capture.
-pub fn copy(web: &WKWebView) {
+/// Captures `web`'s whole page as PNG and hands it to `then`; `None` when there was
+/// nothing to capture. WebKit draws the document into a one-page PDF and that is drawn
+/// over white at the window's backing scale.
+pub fn png(web: &WKWebView, then: impl FnOnce(Option<Vec<u8>>) + 'static) {
     let view: &NSView = web.as_ref();
     let backing = view.window().map_or(2.0, |w| w.backingScaleFactor());
+    let once = std::cell::Cell::new(Some(then));
     let done = RcBlock::new(move |data: *mut NSData, _error: *mut NSError| {
         // SAFETY: WebKit hands either a live NSData or null, for the block's duration.
         let png = unsafe { data.as_ref() }.and_then(|pdf| png_of(pdf, backing));
-        match png {
-            Some(png) => {
-                let board = NSPasteboard::generalPasteboard();
-                board.clearContents();
-                // SAFETY: the system's own pasteboard type constant.
-                let kind = unsafe { NSPasteboardTypePNG };
-                board.setData_forType(Some(&NSData::with_bytes(&png)), kind);
-            }
-            None => objc2_app_kit::NSBeep(),
+        if let Some(then) = once.take() {
+            then(png);
         }
     });
     // SAFETY: no configuration captures the entire web content; the handler runs on
     // the main thread and takes nullable arguments.
     unsafe { web.createPDFWithConfiguration_completionHandler(None, &done) };
+}
+
+/// Captures `web`'s whole page and puts it on the pasteboard; a beep when there was
+/// nothing to capture.
+pub fn copy(web: &WKWebView) {
+    png(web, |png| match png {
+        Some(png) => {
+            let board = NSPasteboard::generalPasteboard();
+            board.clearContents();
+            // SAFETY: the system's own pasteboard type constant.
+            let kind = unsafe { NSPasteboardTypePNG };
+            board.setData_forType(Some(&NSData::with_bytes(&png)), kind);
+        }
+        None => objc2_app_kit::NSBeep(),
+    });
+}
+
+/// The pixel size a PNG header declares, for an answer that names it.
+pub fn png_size(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || png.get(..8) != Some(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let width = u32::from_be_bytes(png.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(png.get(20..24)?.try_into().ok()?);
+    Some((width, height))
 }
 
 /// The one-page PDF drawn into a bitmap over white, as PNG.
@@ -109,6 +129,15 @@ fn png_of(pdf: &NSData, backing: f64) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_png_s_size_is_read_from_its_header() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        assert_eq!(png_size(&png), Some((640, 480)));
+        assert_eq!(png_size(b"not a png"), None);
+    }
 
     #[test]
     fn a_page_is_drawn_at_the_screen_s_scale_until_it_would_pass_the_pixel_budget() {
